@@ -1,3 +1,29 @@
+> **v2.36 LOCAL CUMULATIVE RELEASE CANDIDATE — NOT DEPLOYED.** Based on the original complete v2.35 source, preserving the project/compliance/ERP and alarm implementations. Adds an owner-only firmware-readiness panel, a safe offline firmware-capture metadata sanitizer, experimental firmware compatibility docs, and expanded validation tests. Simulator or last-seen data is **not** accepted as physical-firmware proof. See [v2.36 notes](docs/RELEASE-NOTES-V2-36.md) and [v2.36 deployment guide](docs/DEPLOY-CHECKLIST-V2-36.md).
+
+> **v2.35 LOCAL RELEASE CANDIDATE — NOT DEPLOYED.** This cumulative source adds tenant-isolated maps, independently scheduled alarm escalation with SendGrid email delivery, safer inspection approvals and efficient report pagination. It is not production-verified. Start with [v2.35 release notes](docs/RELEASE-NOTES-V2-35.md) and [one-deploy plan](docs/DEPLOY-CHECKLIST-V2-35.md).
+
+> **v2.34 LOCAL CUMULATIVE REVIEW — NOT DEPLOYED.** Builds on the v2.31 source with v2.32 facilities/compliance/report foundation, v2.33 project documents/permissions/closeout and v2.34 optional excursion-to-incident automation. Nothing has been pushed to GitHub, Netlify or Supabase. See [v2.34 release notes](docs/EXPANSION-V2-34-REVIEW.md) and [migration guide](docs/DEPLOY-CHECKLIST-V2-34.md).
+
+> **LOCAL REVIEW BUILD ONLY — v2.32 Major Platform Expansion.** No GitHub push, Netlify deploy, or Supabase migration performed. The changes add optional Facilities/Easy Compliance workspace, versioned inspections, incidents and report services. Read [`docs/EXPANSION-V2-32-REVIEW.md`](docs/EXPANSION-V2-32-REVIEW.md) for implementation status and staging blockers.
+
+# v2.30 — Device-specific secure ingest keys
+
+See [Device Auth v2.30](docs/DEVICE-AUTH-V2-30.md) for firmware changes, SQL migration, legacy compatibility and tests.
+
+**Critical:** v2.30 defaults to disabling legacy shared-secret ingest. To keep current firmware sending during the transition, set `ENABLE_LEGACY_DEVICE_INGEST=true` and keep `DEVICE_INGEST_SECRET` defined on Netlify before deploying. The new firmware should switch to per-device authorization keys. When all devices are migrated, turn legacy mode back off.
+
+---
+
+## v2.29 — ERP & External Systems
+
+See [deployment and testing instructions](docs/ERP-INTEGRATIONS.md). Includes project-scoped Push/Pull, encrypted credentials, scheduled delivery, activity, CSV exports and tests. Do not deploy to production without running `database/abatement-link-v2-29-erp-integrations.sql` and setting `INTEGRATION_ENCRYPTION_KEY`.
+
+# Abatement Link v2.27 All-Device Ingest Simulator
+
+Adds an Ingest page simulator mode that can send live interval/alarm payloads to every visible verified device once per minute.
+
+No SQL patch required. Upload the zip contents to the GitHub repo root and deploy.
+
 # Abatement Link v2.1 - Supabase Live Data Build
 
 This is the first database-backed version of Abatement Link.
@@ -7,7 +33,7 @@ This is the first database-backed version of Abatement Link.
 - Email/password signup and login through Supabase Auth.
 - Device claiming by serial number.
 - Device starts as Not Verified.
-- Device can be marked verified by matching validation_code through the ingest endpoint, or by the test button in the UI.
+- In v2.31, a physical PPM4/RPM logs in with an authorized user account to verify the registration. No browser test-verification button or legacy validation-code verification remains.
 - Connected/disconnected status uses last_seen_at and the 3-hour rule.
 - Device JSON ingestion through Netlify Function: `/.netlify/functions/ingest-device`.
 - Raw payload + parsed readings saved to Supabase.
@@ -70,16 +96,7 @@ Example body:
 }
 ```
 
-To validate a device from ingest, include:
-
-```json
-{
-  "unique_id": "14374082",
-  "validation_code": "123456",
-  "Count": "1",
-  "Event1": "PRESSURE R1S1 OK -13.860 NORMAL"
-}
-```
+**v2.31:** The legacy `validation_code` in JSON does **not** verify a device. For the real login and per-device token contract, see `docs/DEVICE-LOGIN-V2-31.md`. The shared-secret example above is for transitional legacy ingest only, and requires `ENABLE_LEGACY_DEVICE_INGEST=true`.
 
 ## Notes
 
@@ -166,7 +183,7 @@ This build adds safe handling for a serial number that is already registered:
 - Add Device now checks the serial through a protected Netlify function.
 - If the serial already exists, the UI warns: "This device already exists, if you verify it all previous data may be deleted and ownership will be moved to this account."
 - The user can still add the device as **Not Verified**.
-- After the physical device verifies that new claim with the validation code, the device page asks whether to:
+- After an authorized physical-device login verifies that new claim, the device page asks whether to:
   - keep previous datalog/alarm history and move it to the new account, or
   - delete previous datalog/alarm history and start fresh.
 - The old registration is removed after the user makes that choice.
@@ -347,3 +364,37 @@ Run:
 ```txt
 database/abatement-link-v2-26-map-first-rls-fix.sql
 ```
+
+## v2.28 alarm escalation + map/device details
+
+This build adds the first proper alarm escalation system and improves the map/device flow.
+
+### Escalation system
+
+- New Escalation page.
+- Default 5-level escalation ladder:
+  - Level 1: Device owner / job tech immediately
+  - Level 2: Company admins after 5 minutes
+  - Level 3: Project / site lead after 15 minutes
+  - Level 4: Safety / infection control after 30 minutes
+  - Level 5: Emergency contact after 60 minutes
+- Active alarms now track current escalation level, next escalation time, acknowledgement, snooze, and escalation history.
+- Acknowledge pauses escalation.
+- Snooze pauses escalation until the snooze expires.
+- Repeat escalation messages can continue at the policy repeat interval while the alarm remains active.
+- Phone push is sent when VAPID is configured; email/SMS escalation logs are staged for provider integration.
+
+### Map improvements
+
+- Clicking a device icon on the map opens a small detail tab beside the icon.
+- The detail tab shows serial, model, live value, active alarm state, escalation status, acknowledge/snooze buttons, and a link to the device page.
+- Device pages now show whether the device is part of a map/dashboard and provide direct links back to those maps.
+
+Existing databases should run:
+
+```txt
+database/abatement-link-v2-28-alarm-escalation-patch.sql
+```
+
+## v2.31 — Physical device login & verification (new)
+A registered PPM4/RPM remains **Not Verified** until a user enters their Abatement Link email/password on the physical monitor. The monitor sends `{email,password,only_token:true,unique_id}` to `POST /api/v1/devices/login`; Abatement Link verifies authorization, then returns a unique revocable device token for regular ingest. No user login session/JWT is given to firmware. See [docs/DEVICE-LOGIN-V2-31.md](docs/DEVICE-LOGIN-V2-31.md). Apply `database/abatement-link-v2-31-physical-login.sql` after v2.30. Set `DEVICE_LOGIN_RATE_KEY` in Netlify (`openssl rand -hex 32`). The vendor's response format is still unconfirmed; firmware changes are required. Ingest cannot verify devices using six-digit codes and the browser test-verification button is removed.

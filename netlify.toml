@@ -5,11 +5,6 @@
 [functions]
   directory = "netlify/functions"
 
-[[redirects]]
-  from = "/*"
-  to = "/index.html"
-  status = 200
-
 [[headers]]
   for = "/index.html"
   [headers.values]
@@ -24,3 +19,56 @@
   for = "/manifest.webmanifest"
   [headers.values]
     Cache-Control = "no-cache"
+
+# Preserve current PPM4/RPM QA and production login paths for hostname-only test builds.
+# Internal rewrites - no redirects; firmware sees its original path.
+[[redirects]]
+  from = "/prod/login"
+  to = "/.netlify/functions/device-login"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/qa/login"
+  to = "/.netlify/functions/device-login"
+  status = 200
+  force = true
+
+# PPM4/RPM physical monitor login. Keep ahead of the SPA catch-all.
+[[redirects]]
+  from = "/api/v1/devices/login"
+  to = "/.netlify/functions/device-login"
+  status = 200
+  force = true
+
+# External read-only REST API. These redirects MUST precede the SPA catch-all
+# in effective Netlify configuration (Netlify sorts forced functions before SPA).
+[[redirects]]
+  from = "/api/v1/integrations/devices"
+  to = "/.netlify/functions/erp-pull?resource=devices"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/v1/integrations/projects"
+  to = "/.netlify/functions/erp-pull?resource=projects"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/v1/integrations/readings"
+  to = "/.netlify/functions/erp-pull?resource=readings"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/v1/integrations/alerts"
+  to = "/.netlify/functions/erp-pull?resource=alerts"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+

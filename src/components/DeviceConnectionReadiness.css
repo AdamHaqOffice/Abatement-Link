@@ -1,0 +1,20 @@
+.al-firmware-card { margin: 1rem 0; border: 1px solid var(--line, #d8e1e7); border-radius: 14px; padding: clamp(1rem, 2vw, 1.5rem); background: var(--surface, #fff); color: var(--text, #182631); }
+.al-firmware-card__heading { display:flex; justify-content:space-between; flex-wrap:wrap; gap:.75rem; align-items:start; }
+.al-firmware-card h3 { margin:0 0 .25rem; font-size:1.05rem; }
+.al-firmware-card p { margin:.15rem 0; line-height:1.4; }
+.al-firmware-card__heading p, .al-firmware-steps small { color:var(--muted, #5b6871); font-size:.88rem; }
+.al-firmware-chip { display:inline-block; font-size:.77rem; font-weight:700; padding:.35rem .6rem; border-radius:40px; white-space:nowrap; }
+.al-firmware-chip--pending { background:#f5eee0; color:#765311; }
+.al-firmware-chip--complete { background:#e7f5ed; color:#20643f; }
+.al-firmware-card__notice { margin:1rem 0 !important; padding:.75rem 1rem; border-left:3px solid #b68423; background:#fff8e7; color:#3d2d0a; border-radius:4px; font-size:.9rem; }
+.al-firmware-steps { margin: .75rem 0 0; padding:0; list-style:none; }
+.al-firmware-steps li { display:grid; grid-template-columns:12px minmax(0,1fr) auto; gap:.7rem; align-items:center; padding:.65rem .15rem; border-top:1px solid var(--line, #e6ebee); }
+.al-firmware-steps small { display:block; margin-top:.15rem; }
+.al-firmware-dot { width:10px; height:10px; border-radius:50%; background:#8a9398; }
+.al-firmware-dot--complete { background:#228653; }
+.al-firmware-dot--stale { background:#b68423; }
+.al-firmware-stepstate { font-size:.78rem; color:var(--muted, #5b6871); }
+@media (max-width:540px) { .al-firmware-steps li {grid-template-columns:12px minmax(0,1fr);} .al-firmware-stepstate {grid-column:2;} }
+
+.al-firmware-card__server-contact { font-size:.87rem; color:var(--muted, #5b6871); margin:.65rem 0 !important; }
+.al-firmware-card__server-contact strong { color:var(--text, #182631); }

@@ -1,21 +1,28 @@
 {
-  "name": "abatement-link-v2-26-map-first",
-  "version": "2.26.0",
+  "name": "abatement-link-v2-36-firmware-readiness",
+  "version": "2.36.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.mjs",
+    "preflight": "node scripts/release-preflight.mjs"
   },
   "dependencies": {
-    "@supabase/supabase-js": "latest",
-    "@vitejs/plugin-react": "latest",
-    "vite": "latest",
-    "react": "latest",
-    "react-dom": "latest",
-    "react-router-dom": "latest",
-    "web-push": "latest"
+    "@supabase/supabase-js": "^2.0.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "vite": "^7.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.0.0",
+    "web-push": "^3.6.7",
+    "undici": "^6.21.3",
+    "pdfkit": "^0.17.2"
   },
-  "devDependencies": {}
+  "devDependencies": {},
+  "engines": {
+    "node": ">=22 <24"
+  }
 }
