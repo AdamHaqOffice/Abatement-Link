@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import webpush from 'web-push';
+import { extractDeviceToken, hashDeviceToken, sanitizeFirmwarePayload, constantTimeMatch, deviceTokenIsPresent } from './_devices/auth.js';
 
 const metricAliases = [
   ['PRESSURE', 'pressure'], ['TEMP', 'temperature'], ['TEMPERATURE', 'temperature'], ['HUM', 'humidity'],
@@ -69,8 +70,7 @@ function parsePayload(payload) {
   const serial = String(payload.unique_id || payload.serial || payload.serial_number || '').trim();
   const jobNo = String(payload.JobNo || payload.job_no || payload.jobNumber || '').trim();
   const deviceTs = parseDeviceTimestamp(payload.TS || payload.timestamp).toISOString();
-  const validationCode = String(payload.validation_code || payload.ValidationCode || payload.code || '').trim();
-  const count = Math.max(1, Number(payload.Count || 1));
+  const count = Math.max(1, Math.min(100, Number(payload.Count || 1) || 1));
   const readings = [];
 
   for (let i = 1; i <= count; i += 1) {
@@ -95,7 +95,7 @@ function parsePayload(payload) {
     });
   }
 
-  return { serial, jobNo, deviceTs, validationCode, readings };
+  return { serial, jobNo, deviceTs, readings };
 }
 
 
@@ -108,19 +108,20 @@ function configureWebPush() {
   return true;
 }
 
-function notificationTitle(state) {
-  if (state === 'high') return 'Abatement Link: HIGH alarm';
-  if (state === 'low') return 'Abatement Link: LOW alarm';
-  return 'Abatement Link: returned to OK';
+function notificationTitle(state, level) {
+  const prefix = level ? `Abatement Link L${level}:` : 'Abatement Link:';
+  if (state === 'high') return `${prefix} HIGH alarm`;
+  if (state === 'low') return `${prefix} LOW alarm`;
+  return `${prefix} returned to OK`;
 }
 
-function notificationBody(device, alarm, state) {
+function notificationBody(device, alarm, state, level) {
   const label = device?.nickname || device?.serial_number || 'Device';
   const metric = String(alarm?.metric || 'reading').replace(/_/g, ' ');
   const room = alarm?.room_no ? `Room ${alarm.room_no}` : 'Room';
   const sensor = alarm?.sensor_no ? `S${alarm.sensor_no}` : '';
   const value = alarm?.value ?? '—';
-  return `${label} · ${room}${sensor ? ` ${sensor}` : ''} · ${metric} ${value}`;
+  return `${label} · ${room}${sensor ? ` ${sensor}` : ''} · ${metric} ${value}${level ? ` · Level ${level}` : ''}`;
 }
 
 async function sendPhonePushes(db, log, device, alarm, state, vapidReady) {
@@ -145,8 +146,8 @@ async function sendPhonePushes(db, log, device, alarm, state, vapidReady) {
   }
 
   const payload = JSON.stringify({
-    title: notificationTitle(state),
-    body: notificationBody(device, alarm, state),
+    title: notificationTitle(state, log.escalation_level),
+    body: notificationBody(device, alarm, state, log.escalation_level),
     icon: '/icon-192.png',
     badge: '/favicon.png',
     tag: `alarm-${device.id}-${alarm.metric || 'metric'}-r${alarm.room_no || 0}-s${alarm.sensor_no || 0}`,
@@ -161,10 +162,10 @@ async function sendPhonePushes(db, log, device, alarm, state, vapidReady) {
         endpoint: sub.endpoint,
         keys: { p256dh: sub.p256dh, auth: sub.auth },
       }, payload);
-      results.push({ endpoint: sub.endpoint, ok: true });
+      results.push({ subscription_id: sub.id, ok: true });
     } catch (err) {
       const statusCode = err.statusCode || err.status;
-      results.push({ endpoint: sub.endpoint, ok: false, statusCode, message: err.message });
+      results.push({ subscription_id: sub.id, ok: false, statusCode });
       if (statusCode === 404 || statusCode === 410) {
         await db.from('push_subscriptions').update({ enabled: false, updated_at: new Date().toISOString() }).eq('id', sub.id);
       }
@@ -174,7 +175,7 @@ async function sendPhonePushes(db, log, device, alarm, state, vapidReady) {
   const sent = results.filter((item) => item.ok).length;
   await db.from('notification_logs').update({
     status: sent ? 'sent-phone-push' : 'push-send-failed',
-    recipients: subscriptions.map((sub) => sub.endpoint),
+    recipients: subscriptions.map((sub) => ({ subscription_id: sub.id })),
     provider_response: { sent, attempted: results.length, results },
   }).eq('id', log.id);
 }
@@ -191,45 +192,64 @@ export const handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return json(204, {});
   if (event.httpMethod !== 'POST') return json(405, { error: 'Use POST.' });
 
+  if (Buffer.byteLength(event.body || '', 'utf8') > 262144) return json(413, { error: 'Payload too large.' });
   let payload;
-  try { payload = JSON.parse(event.body || '{}'); } catch { return json(400, { error: 'Invalid JSON.' }); }
-
-  const configuredSecret = process.env.DEVICE_INGEST_SECRET;
-  const providedSecret = event.headers['x-ingest-secret'] || event.queryStringParameters?.secret || payload.secret;
-  if (configuredSecret && providedSecret !== configuredSecret) {
-    return json(401, { error: 'Invalid ingest secret.' });
-  }
+  try { payload = sanitizeFirmwarePayload(JSON.parse(event.body || '{}')); }
+  catch { return json(400, { error: 'Invalid JSON.' }); }
+  const parsed = parsePayload(payload);
+  // Pairing codes are not telemetry. Never persist them in raw_payload.
+  delete payload.validation_code;
+  delete payload.ValidationCode;
+  delete payload.code;
+  if (!parsed.serial) return json(400, { error: 'Payload must include unique_id or serial_number.' });
+  if (!parsed.readings.length) return json(400, { error: 'Payload did not contain any Event fields to store.' });
 
   const supabaseUrl = process.env.SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!supabaseUrl || !serviceKey) return json(500, { error: 'Supabase server env vars are missing.' });
-
-  const parsed = parsePayload(payload);
-  if (!parsed.serial) return json(400, { error: 'Payload must include unique_id, serial, or serial_number.' });
-  if (!parsed.readings.length) return json(400, { error: 'Payload did not contain any Event fields to store.' });
-
-  const db = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
-  const { data: matchingDevices, error: deviceError } = await db.from('devices')
-    .select('*')
-    .eq('serial_number', parsed.serial)
-    .order('created_at', { ascending: false });
-  if (deviceError) return json(500, { error: deviceError.message });
-  if (!matchingDevices?.length) return json(404, { error: `Serial ${parsed.serial} has not been added by a user yet.` });
-
-  // A serial can have an older verified registration plus a newer Not Verified ownership claim.
-  // If the payload includes a validation code, prioritize the matching claim. Otherwise,
-  // send live data to the finalized/current verified registration until ownership is finalized.
+  if (!supabaseUrl || !serviceKey) return json(503, { error: 'Device ingest is not configured.' });
+  const db = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  const deviceToken = extractDeviceToken(event.headers || {});
   let device = null;
-  if (parsed.validationCode) {
-    device = matchingDevices.find((item) => String(item.validation_code || '') === parsed.validationCode) || null;
-  }
-  if (!device) {
-    device = matchingDevices.find((item) => item.verified_at && !item.pending_takeover) ||
-      matchingDevices.find((item) => item.verified_at) ||
-      matchingDevices[0];
+
+  // Prefer individual device credentials. Never fall back to a shared key if a
+  // device tried to authenticate with an invalid bearer/device token.
+  if (deviceTokenIsPresent(event.headers || {})) {
+    if (!deviceToken) return json(401, { error: 'Invalid device credential.' });
+    const { data: key, error: keyError } = await db.from('device_ingest_keys')
+      .select('id, device_id, revoked_at, expires_at').eq('token_hash', hashDeviceToken(deviceToken)).maybeSingle();
+    if (keyError) return json(503, { error: 'Device credential service is not ready. Apply v2.30 SQL.' });
+    if (!key || key.revoked_at || new Date(key.expires_at).getTime() <= Date.now()) return json(401, { error: 'Invalid device credential.' });
+    const { data: boundDevice, error: boundError } = await db.from('devices')
+      .select('*').eq('id', key.device_id).maybeSingle();
+    if (boundError) return json(503, { error: 'Device lookup unavailable.' });
+    if (!boundDevice || boundDevice.serial_number !== parsed.serial) return json(403, { error: 'This key is not assigned to this device serial.' });
+    if (!boundDevice.verified_at || (boundDevice.pending_takeover && !boundDevice.takeover_finalized_at)) {
+      return json(403, { error: 'This device registration needs verification.' });
+    }
+    const { data: accepted, error: rateError } = await db.rpc('consume_device_ingest_key', { p_key_id: key.id, p_limit: 90 });
+    if (rateError) return json(503, { error: 'Device rate limiter unavailable.' });
+    if (!accepted) return json(429, { error: 'Too many device requests or key is no longer active.' });
+    device = boundDevice;
+  } else {
+    // Deliberate migration-only compatibility switch. Shared keys are NOT
+    // accepted by default, never via URL query or JSON body.
+    const expected = process.env.DEVICE_INGEST_SECRET;
+    const received = event.headers['x-ingest-secret'] || event.headers['X-Ingest-Secret'];
+    if (process.env.ENABLE_LEGACY_DEVICE_INGEST !== 'true' || !constantTimeMatch(received, expected)) {
+      return json(401, { error: 'Device authentication required.' });
+    }
+    const { data: matchingDevices, error: deviceError } = await db.from('devices')
+      .select('*').eq('serial_number', parsed.serial).order('created_at', { ascending: false });
+    if (deviceError) return json(503, { error: 'Device lookup unavailable.' });
+    if (!matchingDevices?.length) return json(404, { error: 'Unregistered device serial.' });
+    // Legacy compatibility MUST NOT verify new registrations or select a
+    // pending takeover by serial. Physical login is the only new proof flow.
+    const verified = matchingDevices.filter((item) => item.verified_at && !item.pending_takeover);
+    if (verified.length !== 1) return json(409, { error: 'Legacy ingest requires exactly one already-verified device registration.' });
+    device = verified[0];
   }
 
-  const verifiedAt = device.verified_at || (parsed.validationCode && parsed.validationCode === device.validation_code ? new Date().toISOString() : null);
+  const verifiedAt = device.verified_at;
   const now = new Date().toISOString();
   const latestMetrics = { ...(device.latest_metrics || {}) };
   const pointMap = new Map((Array.isArray(latestMetrics._points) ? latestMetrics._points : [])
@@ -308,50 +328,202 @@ export const handler = async (event) => {
           started_at: reading.device_ts,
         }).select('*').single();
 
-        await queueNotifications(db, device.id, alarm, reading.alarm_state);
+        await queueNotifications(db, device.id, alarm, reading.alarm_state, 1, 'alarm_started');
       }
-    } else if (reading.alarm_state === 'ok' && active) {
+    } else if (reading.alarm_state === 'ok' && active && /OK ALARM|RETURN TO OK/i.test(reading.event_text || '')) {
       await db.from('alarm_events').update({ resolved_at: reading.device_ts }).eq('id', active.id);
-      await queueNotifications(db, device.id, active, 'ok');
+      await queueNotifications(db, device.id, active, 'ok', null, 'resolved');
     }
   }
+
+  await processDueEscalations(db).catch((err) => console.error('Escalation processing failed', err));
 
   return json(200, { ok: true, serial: parsed.serial, deviceId: device.id, deviceStatus: verifiedAt ? 'verified' : 'not_verified', readingCount: inserted.length });
 };
 
-async function queueNotifications(db, deviceId, alarm, state) {
-  const stateKey = state === 'high' ? 'high' : state === 'low' ? 'low' : 'ok';
 
-  // Alarm-bell / push notifications are default-on for:
-  // 1) the user who owns/added the device
-  // 2) every accepted user in a company that contains this device
-  // A notification_rules row overrides those defaults for that specific user.
-  const { data: device } = await db.from('devices').select('id, owner_id, nickname, serial_number, model').eq('id', deviceId).maybeSingle();
-  const stakeholderIds = new Set();
-  if (device?.owner_id) stakeholderIds.add(device.owner_id);
+function defaultEscalationLevels() {
+  return [
+    { level_number: 1, label: 'Device owner / job tech', delay_minutes: 0, channels: { push: true, email: false, sms: false } },
+    { level_number: 2, label: 'Company admins', delay_minutes: 5, channels: { push: true, email: false, sms: false } },
+    { level_number: 3, label: 'Project / site lead', delay_minutes: 15, channels: { push: true, email: true, sms: false } },
+    { level_number: 4, label: 'Safety / infection control', delay_minutes: 30, channels: { push: true, email: true, sms: false } },
+    { level_number: 5, label: 'Emergency contact', delay_minutes: 60, channels: { push: true, email: true, sms: true } },
+  ];
+}
 
-  const { data: companyLinks } = await db.from('company_devices').select('company_id').eq('device_id', deviceId);
-  const companyIds = [...new Set((companyLinks || []).map((link) => link.company_id).filter(Boolean))];
+function addMinutes(dateValue, minutes) {
+  const date = dateValue ? new Date(dateValue) : new Date();
+  if (Number.isNaN(date.getTime())) return new Date(Date.now() + Number(minutes || 0) * 60000).toISOString();
+  return new Date(date.getTime() + Number(minutes || 0) * 60000).toISOString();
+}
+
+function stateKeyFor(state) {
+  return state === 'high' ? 'high' : state === 'low' ? 'low' : 'ok';
+}
+
+async function getCompanyLinks(db, deviceId) {
+  const { data } = await db.from('company_devices').select('company_id').eq('device_id', deviceId);
+  return [...new Set((data || []).map((link) => link.company_id).filter(Boolean))];
+}
+
+async function loadEscalationBundle(db, deviceId, device) {
+  const fallback = { policy: null, levels: defaultEscalationLevels(), contacts: [], companyIds: [] };
+  try {
+    const companyIds = await getCompanyLinks(db, deviceId);
+    const { data: policies, error } = await db.from('alarm_escalation_policies').select('*').eq('enabled', true);
+    if (error) throw error;
+    let policy = (policies || []).find((item) => item.device_id === deviceId) || null;
+    if (!policy && companyIds.length) policy = (policies || []).find((item) => companyIds.includes(item.company_id)) || null;
+    if (!policy && device?.owner_id) policy = (policies || []).find((item) => item.created_by === device.owner_id && !item.device_id && !item.company_id) || null;
+
+    if (!policy && device?.owner_id) {
+      const { data: created } = await db.from('alarm_escalation_policies').insert({
+        name: 'Default 5-level escalation',
+        enabled: true,
+        require_ack_note: false,
+        pause_on_ack: true,
+        repeat_minutes: 30,
+        created_by: device.owner_id,
+      }).select('*').single();
+      policy = created || null;
+      if (policy) {
+        await db.from('alarm_escalation_levels').insert(defaultEscalationLevels().map((level) => ({
+          policy_id: policy.id,
+          level_number: level.level_number,
+          label: level.label,
+          delay_minutes: level.delay_minutes,
+          channels: level.channels,
+        })));
+      }
+    }
+
+    if (!policy) return { ...fallback, companyIds };
+    const [{ data: levels }, { data: contacts }] = await Promise.all([
+      db.from('alarm_escalation_levels').select('*').eq('policy_id', policy.id).order('level_number', { ascending: true }),
+      db.from('alarm_escalation_contacts').select('*').eq('policy_id', policy.id).eq('active', true),
+    ]);
+    return {
+      policy,
+      levels: levels?.length ? levels : defaultEscalationLevels(),
+      contacts: contacts || [],
+      companyIds,
+    };
+  } catch (err) {
+    console.error('loadEscalationBundle fallback', err.message);
+    return fallback;
+  }
+}
+
+function nextDueForLevel(levels, alarm, nextLevel, repeatMinutes = 30) {
+  const level = (levels || []).find((item) => Number(item.level_number) === Number(nextLevel));
+  if (!level) return addMinutes(new Date(), repeatMinutes);
+  return addMinutes(alarm.started_at || new Date(), Number(level.delay_minutes || 0));
+}
+
+async function usersForEscalationLevel(db, deviceId, device, companyIds, level) {
+  const userIds = new Set();
+  if (device?.owner_id && level <= 1) userIds.add(device.owner_id);
+
   if (companyIds.length) {
     const { data: members } = await db.from('company_members')
-      .select('user_id')
+      .select('user_id, role')
       .in('company_id', companyIds)
       .not('accepted_at', 'is', null);
     for (const member of members || []) {
-      if (member.user_id) stakeholderIds.add(member.user_id);
+      if (!member.user_id) continue;
+      if (level <= 1 && member.user_id === device?.owner_id) userIds.add(member.user_id);
+      else if (level === 2 && ['owner', 'admin'].includes(member.role)) userIds.add(member.user_id);
+      // Levels 3-5 require explicit escalation contacts: avoid alerting every
+      // company viewer/contractor with privileged incident details.
     }
   }
 
-  // Include anyone who already created a rule for the device, even if company sharing changes later.
-  const { data: rules } = await db.from('notification_rules').select('*').eq('device_id', deviceId);
+  // Include users who explicitly configured notification rules for this device.
+  const { data: rules } = await db.from('notification_rules').select('user_id').eq('device_id', deviceId);
   for (const rule of rules || []) {
-    if (rule.user_id) stakeholderIds.add(rule.user_id);
+    if (rule.user_id && level <= 2) userIds.add(rule.user_id);
   }
+  return [...userIds];
+}
 
+async function insertNotificationLogs(db, logs) {
+  if (!logs.length) return [];
+  const { data, error } = await db.from('notification_logs').insert(logs).select('*');
+  if (!error) return data || [];
+
+  // Older databases may not have the new escalation columns yet. Fall back without them.
+  const stripped = logs.map(({ escalation_level, escalation_event_type, ...rest }) => rest);
+  const { data: fallbackData, error: fallbackError } = await db.from('notification_logs').insert(stripped).select('*');
+  if (fallbackError) {
+    console.error('notification log insert failed', fallbackError.message);
+    return [];
+  }
+  return fallbackData || [];
+}
+
+async function sendAlarmEmail(db, log, device, alarm, state) {
+  const recipients = [...new Set((Array.isArray(log.recipients) ? log.recipients : [])
+    .map((value) => String(value || '').trim().toLowerCase())
+    .filter((value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)))].slice(0, 20);
+  const sender = process.env.ALARM_FROM_EMAIL || process.env.REPORT_FROM_EMAIL;
+  const key = process.env.SENDGRID_API_KEY;
+  const update = async (status, provider_response = null) => {
+    const { error } = await db.from('notification_logs').update({ status, provider_response }).eq('id', log.id);
+    if (error) console.error('Alarm email log update failed', error.message);
+  };
+  if (!recipients.length) return update('email-no-recipient');
+  if (process.env.ALARM_EMAIL_ENABLED !== 'true') return update('email-disabled');
+  if (!key || !sender) return update('email-not-configured');
+  try {
+    const title = notificationTitle(state, log.escalation_level);
+    const message = notificationBody(device, alarm, state, log.escalation_level);
+    const result = await fetch('https://api.sendgrid.com/v3/mail/send', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        personalizations: [{ to: recipients.map((email) => ({ email })) }],
+        from: { email: sender },
+        subject: title,
+        content: [{ type: 'text/plain', value: `${message}\n\nOpen Abatement Link to review the alarm and its status.\nThis message does not replace onsite audible/visual safety alarms.` }],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    return update(result.ok ? 'sent-email' : 'email-send-failed', { http_status: result.status, accepted: result.ok });
+  } catch (error) {
+    console.error('Alarm email delivery failed', error.name || 'network error');
+    return update('email-send-failed', { error_type: error.name || 'network' });
+  }
+}
+
+async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 1, escalationEventType = 'alarm_started') {
+  const stateKey = stateKeyFor(state);
+  const { data: device } = await db.from('devices').select('id, owner_id, nickname, serial_number, model').eq('id', deviceId).maybeSingle();
+  const bundle = await loadEscalationBundle(db, deviceId, device);
+  const levelNumber = escalationLevel || Number(alarm.current_escalation_level || 1) || 1;
+  const level = (bundle.levels || []).find((item) => Number(item.level_number) === Number(levelNumber)) || defaultEscalationLevels()[0];
+  const channels = level.channels || { push: true, email: false, sms: false };
+
+  // Resolution goes to people previously notified about this alarm, not to
+  // arbitrary company members who never received its escalation.
+  const { data: priorLogs, error: previousError } = state === 'ok'
+    ? await db.from('notification_logs').select('user_id,channel,recipients')
+        .eq('alarm_id', alarm.id).in('escalation_event_type', ['alarm_started','escalated','repeat']).limit(500)
+    : { data: [], error: null };
+  if (previousError) throw previousError;
+  const previous = priorLogs || [];
+  const previousUsers = [...new Set(previous.map((entry) => entry.user_id).filter(Boolean))];
+  const previousEmails = [...new Set(previous.filter((entry) => entry.channel === 'email')
+    .flatMap((entry) => Array.isArray(entry.recipients) ? entry.recipients : []))];
+  const userIds = state === 'ok'
+    ? previousUsers
+    : await usersForEscalationLevel(db, deviceId, device, bundle.companyIds, levelNumber);
+
+  const { data: rules } = await db.from('notification_rules').select('*').eq('device_id', deviceId);
   const rulesByUser = new Map((rules || []).map((rule) => [rule.user_id, rule]));
   const logs = [];
 
-  for (const userId of stakeholderIds) {
+  for (const userId of userIds) {
     const savedRule = rulesByUser.get(userId);
     const rule = savedRule || {
       user_id: userId,
@@ -367,20 +539,104 @@ async function queueNotifications(db, deviceId, alarm, state) {
       extra_emails: [],
     };
     const extraEmails = Array.isArray(rule.extra_emails) ? rule.extra_emails : [];
+    const useEscalationChannels = levelNumber > 1 && state !== 'ok';
+    const pushOn = useEscalationChannels ? channels.push !== false : rule[`push_${stateKey}`];
+    const emailOn = state === 'ok'
+      ? (previous.some((log) => log.user_id === userId && log.channel === 'email') || rule.email_ok)
+      : (useEscalationChannels ? channels.email === true : rule[`email_${stateKey}`]);
+    const smsOn = useEscalationChannels ? channels.sms === true : rule[`sms_${stateKey}`];
 
-    if (rule[`push_${stateKey}`]) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'push', alarm_state: state, recipients: [], status: savedRule ? 'queued' : 'default-on' });
-    if (rule[`email_${stateKey}`]) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'email', alarm_state: state, recipients: extraEmails, status: 'queued' });
-    if (rule[`sms_${stateKey}`]) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'sms', alarm_state: state, recipients: [], status: 'future-plivo' });
+    if (pushOn) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'push', alarm_state: state, recipients: [], status: savedRule ? 'queued' : 'default-on', escalation_level: levelNumber, escalation_event_type: escalationEventType });
+    if (emailOn) {
+      const recipients = [...extraEmails];
+      if (state === 'ok') {
+        recipients.push(...previous.filter((log) => log.user_id === userId && log.channel === 'email')
+          .flatMap((log) => Array.isArray(log.recipients) ? log.recipients : []));
+      }
+      if (useEscalationChannels) {
+        const { data: profile } = await db.from('profiles').select('email').eq('id', userId).maybeSingle();
+        if (profile?.email) recipients.push(profile.email);
+      }
+      if (recipients.length) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'email', alarm_state: state, recipients: [...new Set(recipients)], status: 'queued-email', escalation_level: levelNumber, escalation_event_type: escalationEventType });
+    }
+    if (smsOn) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'sms', alarm_state: state, recipients: [], status: 'future-plivo', escalation_level: levelNumber, escalation_event_type: escalationEventType });
   }
 
-  if (!logs.length) return;
+  if (state === 'ok' && previousEmails.length) {
+    // Recipients without an Abatement Link account still get their resolution.
+    const alreadyAddressed = new Set(logs.filter((log) => log.channel === 'email')
+      .flatMap((log) => log.recipients).map((email) => String(email).toLowerCase()));
+    const unmatched = previousEmails.filter((email) => !alreadyAddressed.has(String(email).toLowerCase()));
+    if (unmatched.length) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: null,
+      channel: 'email', alarm_state: state, recipients: unmatched, status: 'queued-email',
+      escalation_level: levelNumber, escalation_event_type: 'resolved' });
+  }
+  const contactRows = state === 'ok' ? []
+    : (bundle.contacts || []).filter((contact) => Number(contact.level_number) === Number(levelNumber));
+  for (const contact of contactRows) {
+    const contactChannels = contact.channels || {};
+    if (contact.user_id && contactChannels.push) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: contact.user_id, channel: 'push', alarm_state: state, recipients: [], status: 'queued', escalation_level: levelNumber, escalation_event_type: escalationEventType });
+    if (contact.email && contactChannels.email !== false) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: contact.user_id || null, channel: 'email', alarm_state: state, recipients: [contact.email], status: 'queued-email', escalation_level: levelNumber, escalation_event_type: escalationEventType });
+    if (contact.phone && contactChannels.sms) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: contact.user_id || null, channel: 'sms', alarm_state: state, recipients: [contact.phone], status: 'future-plivo', escalation_level: levelNumber, escalation_event_type: escalationEventType });
+  }
 
-  const { data: insertedLogs } = await db.from('notification_logs').insert(logs).select('*');
+  if (state !== 'ok' && escalationEventType === 'alarm_started') {
+    const level2 = (bundle.levels || []).find((item) => Number(item.level_number) === 2);
+    await db.from('alarm_events').update({
+      escalation_policy_id: bundle.policy?.id || null,
+      current_escalation_level: 1,
+      last_escalated_at: new Date().toISOString(),
+      next_escalation_at: level2 ? nextDueForLevel(bundle.levels, alarm, 2, bundle.policy?.repeat_minutes || 30) : addMinutes(new Date(), 5),
+      updated_at: new Date().toISOString(),
+    }).eq('id', alarm.id).then(() => null, () => null);
+  }
+
+  if (state === 'ok') {
+    await db.from('alarm_events').update({ next_escalation_at: null, updated_at: new Date().toISOString() }).eq('id', alarm.id).then(() => null, () => null);
+  }
+
+  const insertedLogs = await insertNotificationLogs(db, logs);
   const vapidReady = configureWebPush();
-
   for (const log of insertedLogs || []) {
-    if (log.channel === 'push') {
-      await sendPhonePushes(db, log, device, alarm, state, vapidReady);
-    }
+    if (log.channel === 'push') await sendPhonePushes(db, log, device, alarm, state, vapidReady);
+    if (log.channel === 'email') await sendAlarmEmail(db, log, device, alarm, state);
+  }
+}
+
+export async function processDueEscalations(db) {
+  // Atomic SQL lease prevents simultaneous ingest requests and scheduled workers
+  // from escalating the same alarm in the same minute.
+  const response = await db.rpc('claim_due_alarm_escalations', { max_alarms: 20 });
+  if (response.error) throw response.error;
+  const due = response.data || [];
+
+  for (const alarm of due) {
+    // The hardware may have sent OK (or a user may have acknowledged) after
+    // the RPC claimed this alarm. Recheck before delivering notifications.
+    const { data: currentRow, error: currentError } = await db.from('alarm_events')
+      .select('resolved_at,acknowledged_at,snoozed_until').eq('id', alarm.id).maybeSingle();
+    if (currentError) throw currentError;
+    if (!currentRow || currentRow.resolved_at || currentRow.acknowledged_at ||
+        (currentRow.snoozed_until && new Date(currentRow.snoozed_until).getTime() > Date.now())) continue;
+
+    const { data: device } = await db.from('devices').select('id, owner_id, nickname, serial_number, model').eq('id', alarm.device_id).maybeSingle();
+    const bundle = await loadEscalationBundle(db, alarm.device_id, device);
+    const maxLevel = Math.max(...(bundle.levels || defaultEscalationLevels()).map((level) => Number(level.level_number || 1)));
+    const current = Number(alarm.current_escalation_level || 1);
+    const nextLevel = current < maxLevel ? current + 1 : maxLevel;
+    const eventType = current < maxLevel ? 'escalated' : 'repeat';
+
+    await queueNotifications(db, alarm.device_id, alarm, alarm.alarm_state || 'alarm', nextLevel, eventType);
+
+    const nextAfter = nextLevel < maxLevel
+      ? nextDueForLevel(bundle.levels, alarm, nextLevel + 1, bundle.policy?.repeat_minutes || 30)
+      : addMinutes(new Date(), bundle.policy?.repeat_minutes || 30);
+
+    await db.from('alarm_events').update({
+      current_escalation_level: nextLevel,
+      last_escalated_at: new Date().toISOString(),
+      next_escalation_at: nextAfter,
+      updated_at: new Date().toISOString(),
+    }).eq('id', alarm.id);
   }
 }

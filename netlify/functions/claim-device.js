@@ -103,6 +103,21 @@ export const handler = async (event) => {
       .order('updated_at', { ascending: false });
     if (previousError) return json(500, { error: previousError.message });
 
+    // A physical login does NOT authorize deleting or taking over another
+    // organization's device. Enforce this before moving any history.
+    for (const oldDevice of previous || []) {
+      if (oldDevice.owner_id === user.id) continue;
+      const { data: links, error: linksError } = await db.from('company_devices')
+        .select('company_id').eq('device_id', oldDevice.id);
+      if (linksError) return json(503, { error: 'Could not verify ownership of the previous registration.' });
+      const linkedIds = (links || []).map((item) => item.company_id);
+      if (!linkedIds.length) return json(403, { error: 'Ownership transfer requires company administrator approval. Contact support for a device registered elsewhere.' });
+      const { data: memberships, error: memberError } = await db.from('company_members')
+        .select('company_id').eq('user_id', user.id)
+        .in('company_id', linkedIds).in('role', ['owner', 'admin']).not('accepted_at', 'is', null);
+      if (memberError || !memberships?.length) return json(403, { error: 'Only an owner or administrator of the existing company may transfer this registration.' });
+    }
+
     const previousIds = (previous || []).map((item) => item.id);
     const now = new Date().toISOString();
     let movedReadings = 0;
