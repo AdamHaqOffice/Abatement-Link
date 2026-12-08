@@ -1,5 +1,8 @@
+import IntegrationsPage from './IntegrationsPage.jsx';
+import DeviceConnectionReadiness from './components/DeviceConnectionReadiness.jsx';
+import { FacilitiesPage, EasyCompliancePage, ProjectWorkspacePage } from './ExpansionPages.jsx';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Navigate, NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom';
+import { Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { supabase, isSupabaseConfigured } from './lib/supabaseClient.js';
 import { connectionStatus, metricIcon, metricLabel } from './utils/parseDevicePayload.js';
 
@@ -383,6 +386,67 @@ function fromDateTimeLocal(value) {
 
 function displayDateTime(value) {
   return value ? new Date(value).toLocaleString() : '—';
+}
+
+
+function minutesUntilLabel(value) {
+  if (!value) return 'Not scheduled';
+  const ms = new Date(value).getTime() - Date.now();
+  if (Number.isNaN(ms)) return 'Not scheduled';
+  if (ms <= 0) return 'Due now';
+  const minutes = Math.ceil(ms / 60000);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
+function elapsedLabel(value) {
+  if (!value) return '—';
+  const ms = Date.now() - new Date(value).getTime();
+  if (Number.isNaN(ms)) return '—';
+  const minutes = Math.max(0, Math.floor(ms / 60000));
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function escalationLevelText(alarm) {
+  const level = Number(alarm?.current_escalation_level || 0);
+  if (!level) return 'No escalation yet';
+  return `Level ${level}`;
+}
+
+function alarmActionStatus(alarm) {
+  if (!alarm) return 'No active alarm';
+  if (alarm.resolved_at) return `Resolved ${elapsedLabel(alarm.resolved_at)}`;
+  if (alarm.snoozed_until && new Date(alarm.snoozed_until).getTime() > Date.now()) return `Snoozed ${minutesUntilLabel(alarm.snoozed_until)}`;
+  if (alarm.acknowledged_at) return `Acknowledged ${elapsedLabel(alarm.acknowledged_at)}`;
+  return `${escalationLevelText(alarm)} · next ${minutesUntilLabel(alarm.next_escalation_at)}`;
+}
+
+function defaultEscalationLevelsForUi() {
+  return [
+    { level_number: 1, label: 'Device owner / tech', delay_minutes: 0 },
+    { level_number: 2, label: 'Company admins', delay_minutes: 5 },
+    { level_number: 3, label: 'Project / site lead', delay_minutes: 15 },
+    { level_number: 4, label: 'Safety / infection control', delay_minutes: 30 },
+    { level_number: 5, label: 'Emergency contact', delay_minutes: 60 },
+  ];
+}
+
+function mapsForDevice(data, deviceId) {
+  const assets = (data.floorplanAssets || []).filter((asset) => asset.device_id === deviceId);
+  return assets.map((asset) => ({
+    asset,
+    plan: (data.floorplans || []).find((plan) => plan.id === asset.floorplan_id),
+  })).filter((item) => item.plan);
+}
+
+function activeAlarmForDeviceId(data, deviceId) {
+  return (data.alarms || []).find((alarm) => alarm.device_id === deviceId && !alarm.resolved_at) || null;
 }
 
 function projectStatusLabel(status) {
@@ -835,8 +899,12 @@ function AppShell({ session, title, children, data }) {
         <NavLink to="/devices">Devices</NavLink>
         <NavLink to="/map">Map</NavLink>
         <NavLink to="/projects">Projects</NavLink>
+        <NavLink to="/facilities">Facilities</NavLink>
+        <NavLink to="/easy-compliance">Compliance</NavLink>
+        <NavLink to="/integrations">Integrations</NavLink>
         <NavLink to="/companies">Companies</NavLink>
         <NavLink to="/ingest">Ingest</NavLink>
+        <NavLink to="/escalation">Escalation</NavLink>
         <NavLink to="/settings">More</NavLink>
       </nav>
     </div>
@@ -919,7 +987,7 @@ function Protected({ session, children }) {
 }
 
 function useCloudData(session) {
-  const [state, setState] = useState({ devices: [], readings: [], alarms: [], companies: [], members: [], companyInvites: [], companyDevices: [], notifications: [], logs: [], pushSubscriptions: [], projectTypes: [], projects: [], projectRequirements: [], projectAssets: [], projectContacts: [], projectEvents: [], projectCorrectiveActions: [], projectReports: [], areas: [], areaDevices: [], floorplans: [], floorplanAssets: [], loading: true });
+  const [state, setState] = useState({ devices: [], readings: [], alarms: [], companies: [], members: [], companyInvites: [], companyDevices: [], notifications: [], logs: [], pushSubscriptions: [], projectTypes: [], projects: [], projectRequirements: [], projectAssets: [], projectContacts: [], projectEvents: [], projectCorrectiveActions: [], projectReports: [], areas: [], areaDevices: [], floorplans: [], floorplanAssets: [], escalationPolicies: [], escalationLevels: [], escalationContacts: [], alarmAcknowledgements: [], loading: true });
   const claimedInvitesRef = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -928,7 +996,7 @@ function useCloudData(session) {
       claimedInvitesRef.current = true;
       try { await supabase.rpc('claim_my_company_invites'); } catch { /* Older schemas can ignore this. */ }
     }
-    const [devices, readings, alarms, companies, members, companyInvites, companyDevices, notifications, logs, pushSubscriptions, projectTypes, projects, projectRequirements, projectAssets, projectContacts, projectEvents, projectCorrectiveActions, projectReports, areas, areaDevices, floorplans, floorplanAssets] = await Promise.all([
+    const [devices, readings, alarms, companies, members, companyInvites, companyDevices, notifications, logs, pushSubscriptions, projectTypes, projects, projectRequirements, projectAssets, projectContacts, projectEvents, projectCorrectiveActions, projectReports, areas, areaDevices, floorplans, floorplanAssets, escalationPolicies, escalationLevels, escalationContacts, alarmAcknowledgements] = await Promise.all([
       supabase.from('devices').select('*').order('created_at', { ascending: false }),
       supabase.from('device_readings').select('*').order('device_ts', { ascending: false }).limit(400),
       supabase.from('alarm_events').select('*').order('started_at', { ascending: false }).limit(200),
@@ -951,6 +1019,10 @@ function useCloudData(session) {
       supabase.from('area_devices').select('*').order('created_at', { ascending: false }),
       supabase.from('floorplans').select('*').order('created_at', { ascending: false }),
       supabase.from('floorplan_assets').select('*').order('created_at', { ascending: false }),
+      supabase.from('alarm_escalation_policies').select('*').order('created_at', { ascending: false }),
+      supabase.from('alarm_escalation_levels').select('*').order('level_number', { ascending: true }),
+      supabase.from('alarm_escalation_contacts').select('*').order('level_number', { ascending: true }),
+      supabase.from('alarm_acknowledgements').select('*').order('created_at', { ascending: false }).limit(200),
     ]);
     setState({
       devices: devices.data || [],
@@ -975,8 +1047,12 @@ function useCloudData(session) {
       areaDevices: areaDevices.data || [],
       floorplans: floorplans.data || [],
       floorplanAssets: floorplanAssets.data || [],
+      escalationPolicies: escalationPolicies.data || [],
+      escalationLevels: escalationLevels.data || [],
+      escalationContacts: escalationContacts.data || [],
+      alarmAcknowledgements: alarmAcknowledgements.data || [],
       loading: false,
-      errors: [devices.error, readings.error, alarms.error, companies.error, companyInvites.error, pushSubscriptions.error, projects.error, projectRequirements.error, projectAssets.error, projectEvents.error, projectCorrectiveActions.error, areas.error, areaDevices.error, floorplans.error, floorplanAssets.error].filter(Boolean),
+      errors: [devices.error, readings.error, alarms.error, companies.error, companyInvites.error, pushSubscriptions.error, projects.error, projectRequirements.error, projectAssets.error, projectEvents.error, projectCorrectiveActions.error, areas.error, areaDevices.error, floorplans.error, floorplanAssets.error, escalationPolicies.error, escalationLevels.error, escalationContacts.error, alarmAcknowledgements.error].filter(Boolean),
     });
   }, [session]);
 
@@ -1003,6 +1079,10 @@ function useCloudData(session) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'area_devices' }, refresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'floorplans' }, refresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'floorplan_assets' }, refresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarm_escalation_policies' }, refresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarm_escalation_levels' }, refresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarm_escalation_contacts' }, refresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarm_acknowledgements' }, refresh)
       .subscribe();
     return () => supabase.removeChannel(channel);
   }, [session, refresh]);
@@ -1093,8 +1173,8 @@ function DevicesPage({ session, data }) {
       setDuplicateWarning(null);
       setForm({ serial: '', nickname: '', model: 'PPM4' });
       setMessage(result.pendingTakeover
-        ? 'Device added as Not Verified. Because this serial already existed, verification will ask whether to keep or delete previous data.'
-        : 'Device added as Not Verified. Open it to view the validation code and instructions.');
+        ? 'Device added as Not Verified. This serial already existed; after physical-device login, an authorized administrator may need to approve a transfer and choose whether to keep previous data.'
+        : 'Device added as Not Verified. On the physical monitor, enter your Abatement Link email and password to verify it.');
       data.refresh();
     } catch (err) {
       setError(err.message || 'Could not add device.');
@@ -1192,7 +1272,7 @@ function DevicesPage({ session, data }) {
           <label>Model<select value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })}><option>PPM4</option><option>RPM</option><option>Other</option></select></label>
           <button className="primary-button" disabled={addBusy}>{addBusy ? 'Checking…' : 'Add as Not Verified'}</button>
         </form>
-        {duplicateWarning && <div className="alert danger duplicate-serial-warning"><strong>This device already exists.</strong><p>If you verify it, all previous data may be deleted and ownership will be moved to this account.</p><p className="small-note">You can still add it now as Not Verified. Final verification will ask whether to keep previous data or delete it.</p><div className="inline-actions"><button className="primary-button" type="button" onClick={() => addDevice(null, true)} disabled={addBusy}>Add anyway as Not Verified</button><button className="secondary-button" type="button" onClick={() => setDuplicateWarning(null)}>Cancel</button></div></div>}
+        {duplicateWarning && <div className="alert danger duplicate-serial-warning"><strong>This device already exists.</strong><p>A verified registration already exists. An authorized company administrator must approve any transfer; another company’s device cannot be taken over by knowing its serial.</p><p className="small-note">You can add a pending registration, but it cannot take over another organization’s existing monitor.</p><div className="inline-actions"><button className="primary-button" type="button" onClick={() => addDevice(null, true)} disabled={addBusy}>Add anyway as Not Verified</button><button className="secondary-button" type="button" onClick={() => setDuplicateWarning(null)}>Cancel</button></div></div>}
         {message && <div className="alert info">{message}</div>}
         {error && <div className="alert danger">{error}</div>}
       </section>
@@ -1230,6 +1310,72 @@ function DevicesPage({ session, data }) {
   );
 }
 
+async function deviceKeyRequest(session, payload) {
+  const token = session?.access_token;
+  if (!token) throw new Error('Sign in again to manage device credentials.');
+  const res = await fetch('/.netlify/functions/device-credentials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Device key request failed.');
+  return body;
+}
+
+function DeviceKeysPanel({ session, device }) {
+  const [keys, setKeys] = useState([]);
+  const [newToken, setNewToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [days, setDays] = useState(365);
+  const isReady = Boolean(device.verified_at && (!device.pending_takeover || device.takeover_finalized_at));
+  const activeKeys = keys.filter((k) => !k.revoked_at && new Date(k.expires_at).getTime() > Date.now());
+
+  const loadKeys = useCallback(async () => {
+    try {
+      const result = await deviceKeyRequest(session, { action: 'list', deviceId: device.id });
+      setKeys(result.keys || []);
+    } catch (err) { setMessage(err.message); }
+  }, [session?.access_token, device.id]);
+  useEffect(() => { setNewToken(''); loadKeys(); }, [loadKeys]);
+
+  async function createKey() {
+    setBusy(true); setMessage(''); setNewToken('');
+    try {
+      const result = await deviceKeyRequest(session, { action: 'create', deviceId: device.id, durationDays: days });
+      setNewToken(result.token);
+      setMessage('Key created. Copy it now and enter it on the physical device; it cannot be displayed again.');
+      await loadKeys();
+    } catch (err) { setMessage(err.message); }
+    finally { setBusy(false); }
+  }
+
+  async function revokeKey(keyId) {
+    if (!window.confirm('Revoke this key now? Any device using it will stop uploading until its new key is installed.')) return;
+    setBusy(true); setMessage('');
+    try {
+      await deviceKeyRequest(session, { action: 'revoke', deviceId: device.id, keyId });
+      setNewToken(''); setMessage('Key revoked.'); await loadKeys();
+    } catch (err) { setMessage(err.message); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="panel device-key-panel">
+    <div className="section-head"><div><p className="eyebrow">Security</p><h2>Device connection key</h2></div><span className="muted">{activeKeys.length} active</span></div>
+    <p className="muted">Give this device its own private key to send data securely to Abatement Link. Existing measurements and alarm JSON stay unchanged.</p>
+    {!isReady && <p className="alert info">Finish verifying this device and any ownership transfer before generating a new connection key.</p>}
+    {isReady && <div className="inline-actions device-key-actions">
+      <label>Expires after <select value={days} onChange={(e) => setDays(Number(e.target.value))}><option value={30}>30 days</option><option value={90}>90 days</option><option value={365}>365 days</option></select></label>
+      <button type="button" className="primary-button" disabled={busy || activeKeys.length >= 2} onClick={createKey}>{busy ? 'Working…' : activeKeys.length ? 'Generate replacement key' : 'Generate device key'}</button>
+    </div>}
+    {activeKeys.length >= 2 && <p className="muted">Maximum two active keys. Revoke an old key before generating another.</p>}
+    {newToken && <div className="device-key-created"><strong>New device key — visible only now</strong><div className="inline-actions"><input type="text" aria-label="New device token" value={newToken} readOnly /><button type="button" className="secondary-button" onClick={() => navigator.clipboard.writeText(newToken).then(() => setMessage('Copied to clipboard.')).catch(() => setMessage('Copy the key from the field.'))}>Copy</button><button type="button" className="secondary-button" onClick={() => setNewToken('')}>Hide</button></div><p>On the firmware, send the key as <code>Authorization: Bearer [key]</code> or <code>x-device-token: [key]</code>. Do not place it in the JSON body.</p></div>}
+    {message && <p className="small-note" role="status">{message}</p>}
+    {keys.length > 0 && <div className="device-key-list">{keys.map((key) => <div className="device-key-row" key={key.id}><div><strong>{key.token_hint}…</strong><small>{key.revoked_at ? 'Revoked' : new Date(key.expires_at) <= new Date() ? 'Expired' : 'Active'} · expires {new Date(key.expires_at).toLocaleDateString()} · last used {key.last_used_at ? new Date(key.last_used_at).toLocaleString() : 'never'}</small></div>{!key.revoked_at && <button type="button" className="secondary-button slim" disabled={busy} onClick={() => revokeKey(key.id)}>Revoke</button>}</div>)}</div>}
+  </section>;
+}
+
 function DevicePage({ session, data }) {
   const { deviceId } = useParams();
   const navigate = useNavigate();
@@ -1247,6 +1393,7 @@ function DevicePage({ session, data }) {
   const latestIntervalTime = latestIntervalTimestamp(device, readings);
   const hasCurrentIntervalData = hasRecentTimestamp(latestIntervalTime) || (hasRecentTimestamp(device.last_seen_at) && latestPoints.length > 0);
   const hasAlarmPointData = alarms.length > 0 || readings.some((reading) => String(reading.event_text || '').toUpperCase().includes('ALARM'));
+  const mapPlacements = mapsForDevice(data, device.id);
 
   async function finalizeTakeover(deletePreviousData) {
     setError('');
@@ -1277,14 +1424,36 @@ function DevicePage({ session, data }) {
   return (
     <AppShell session={session} title={device.nickname || device.serial_number} data={data}>
       <section className="device-hero">
-        <div><p className="eyebrow">{device.model} · Serial {device.serial_number}</p><h1>{device.nickname || device.serial_number}</h1><div className="inline-actions"><StatusPill status={status} /><span>Validation code: {device.validation_code}</span></div></div>
+        <div><p className="eyebrow">{device.model} · Serial {device.serial_number}</p><h1>{device.nickname || device.serial_number}</h1><div className="inline-actions"><StatusPill status={status} /></div></div>
         <div className="inline-actions hero-device-actions"><button className="secondary-button" type="button" onClick={() => setCsvOpen(true)}>Download CSV</button><NavLink className="secondary-button" to={`/devices/${device.id}/notifications`}>Notifications</NavLink></div>
       </section>
       {csvOpen && <CsvDownloadModal device={device} onClose={() => setCsvOpen(false)} />}
       {error && <div className="alert danger">{error}</div>}
-      {!device.verified_at && <section className="panel warning-panel"><h2>Device is Not Verified</h2><p>Tell the customer to enter validation code <strong>{device.validation_code}</strong> on the physical device. The Netlify ingest endpoint will mark it verified when it receives a matching validation_code field. For internal testing, use the Verify Device button on the Ingest page.</p>{device.pending_takeover && <p className="small-note"><strong>Serial ownership warning:</strong> this serial was already registered. After verification, Abatement Link will ask whether previous data should be kept or deleted.</p>}</section>}
+      {!device.verified_at && <section className="panel warning-panel device-pairing-panel"><p className="eyebrow">Physical monitor verification</p><h2>Waiting for the monitor to sign in</h2><p>This serial is registered but <strong>Not Verified</strong>. To connect it:</p><ol><li>Open <strong>Communications → Cloud Setup</strong> on the physical PPM4 or RPM.</li><li>Use the firmware team's instructions to select the experimental Abatement Link endpoint (the menu name may differ).</li><li>Enter the requested account credentials using the monitor interface, then attempt its cloud connection.</li></ol><p className="muted small-note">The server is prepared to validate a preregistered serial and authorized account, but experimental firmware compatibility is still unverified. Refresh this page afterward. Never send passwords or connection tokens to support logs.</p>{device.pending_takeover && <p className="small-note"><strong>Existing registration:</strong> if this serial is already registered, the existing company administrator may need to approve a transfer. You cannot take over another company's monitor just by entering its serial.</p>}</section>}
       {device.verified_at && device.pending_takeover && !device.takeover_finalized_at && <section className="panel warning-panel takeover-panel"><p className="eyebrow">Device ownership</p><h2>This serial was already registered.</h2><p>Would you like to delete all previous data? Either way, ownership will be moved to this account and the old registration will be removed.</p><div className="inline-actions"><button className="primary-button" type="button" onClick={() => finalizeTakeover(false)} disabled={claimBusy}>{claimBusy ? 'Working…' : 'Keep previous data'}</button><button className="danger-button" type="button" onClick={() => finalizeTakeover(true)} disabled={claimBusy}>Delete previous data</button></div><p className="muted small-note">Keeping previous data moves existing datalog and alarm history onto this account. Deleting previous data starts this device fresh.</p></section>}
       {claimMessage && <div className="alert info">{claimMessage}</div>}
+      {session?.user?.id === device.owner_id && <DeviceConnectionReadiness
+        registered={Boolean(device.serial_number)}
+        verified={Boolean(device.verified_at && (!device.pending_takeover || device.takeover_finalized_at))}
+        lastServerContactAt={device.last_seen_at || null}
+        latestTelemetryReceivedAt={null}
+        latestPhysicalAlarmReceivedAt={null}
+        firmwareTestStatus="not_tested"
+      />}
+      {session?.user?.id === device.owner_id && device.verified_at && <details className="panel device-advanced-keys"><summary>Advanced · Device connection keys</summary><p className="muted small-note">The server can issue device-specific keys. Automatic delivery and token use depend on the firmware protocol and are not yet confirmed for the experimental build. Use manual keys only for supported firmware and recovery.</p><DeviceKeysPanel session={session} device={device} /></details>}
+      <section className="panel map-membership-panel">
+        <div className="section-head"><div><p className="eyebrow">Map / dashboard</p><h2>{mapPlacements.length ? 'This device is placed on a map.' : 'This device is not on a map yet.'}</h2></div><NavLink className="secondary-button slim" to="/map">Open maps</NavLink></div>
+        {mapPlacements.length ? (
+          <div className="map-membership-list">
+            {mapPlacements.map(({ asset, plan }) => (
+              <NavLink className="map-membership-row" key={asset.id} to={`/map?plan=${plan.id}`}>
+                <strong>{plan.name}</strong>
+                <small>{asset.label || device.nickname || device.serial_number} · placed at {Number(asset.x ?? 0).toFixed(1)}%, {Number(asset.y ?? 0).toFixed(1)}%</small>
+              </NavLink>
+            ))}
+          </div>
+        ) : <p className="muted">Open the Map page, choose or create a floorplan, then place this device. Once placed, it appears here with a direct link back to the map.</p>}
+      </section>
       {!hasAlarmPointData && <section className="panel setup-panel"><p className="eyebrow">Alarm setup</p><h2>Set off one test alarm from the device.</h2><p>Please set off an alarm with your desired alarm points on your physical device. Abatement Link will not know this device’s alarm points until the unit sends a <strong>HIGH ALARM</strong>, <strong>LOW ALARM</strong>, or <strong>OK ALARM</strong> event.</p><p className="muted small-note">After the alarm returns to a good value and the device sends OK ALARM, the alarm history and notifications will reflect the real alarm behavior.</p></section>}
       {!hasCurrentIntervalData && <section className="panel setup-panel"><p className="eyebrow">Live data setup</p><h2>No current interval data yet.</h2><p>To set live data, go on your device to <strong>Communications &gt; Cloud Setup &gt; Cloud Intervals</strong> and turn on/send interval data for this device.</p><p className="muted small-note">Once Abatement Link receives current INTERVAL data, this setup reminder will go away.</p></section>}
       <section className="metric-grid large">
@@ -1535,6 +1704,8 @@ function ProjectsPage({ session, data }) {
   );
 }
 
+function LinkToCompliance({ projectId }) { return <NavLink className="secondary-button slim" to={`/projects/${projectId}/workspace`}>Easy Compliance / Reports</NavLink>; }
+
 function ProjectPage({ session, data }) {
   const { projectId } = useParams();
   const project = data.projects.find((item) => item.id === projectId);
@@ -1703,6 +1874,7 @@ function ProjectPage({ session, data }) {
           <p className="eyebrow">{projectType?.name || 'Project'}</p>
           <h1>{project.project_name}</h1>
           <p className="muted">{project.project_number || 'No project number'} · {project.facility || 'No facility'} · {project.room_area || project.department || 'No room/area'}</p>
+          <LinkToCompliance projectId={project.id} />
           <div className="chip-row"><span>{projectStatusLabel(project.status)}</span><span>{project.containment_type || 'Containment not set'}</span><span>Started: {displayDateTime(project.started_at)}</span></div>
         </div>
         <div className="quick-buttons">
@@ -1821,6 +1993,8 @@ function ProjectPage({ session, data }) {
 
 
 function MapDashboardPage({ session, data }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedPlanId = searchParams.get('plan') || '';
   const scopeOptions = useMemo(() => deviceScopeOptions(data).filter((option) => option.type !== 'area'), [data.devices, data.companies, data.companyDevices, data.projects, data.projectAssets]);
   const [scopeKey, setScopeKey] = useState('all:all');
   const [selectedPlanId, setSelectedPlanId] = useState('');
@@ -1837,11 +2011,22 @@ function MapDashboardPage({ session, data }) {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [draggingAssetId, setDraggingAssetId] = useState(null);
   const [draftPositions, setDraftPositions] = useState({});
+  const [selectedAssetId, setSelectedAssetId] = useState('');
   const mapSurfaceRef = useRef(null);
 
   useEffect(() => {
     if (!scopeOptions.some((option) => `${option.type}:${option.id}` === scopeKey)) setScopeKey('all:all');
   }, [scopeOptions, scopeKey]);
+
+  useEffect(() => {
+    if (!requestedPlanId) return;
+    const plan = (data.floorplans || []).find((item) => item.id === requestedPlanId);
+    if (!plan) return;
+    if (plan.company_id) setScopeKey(`company:${plan.company_id}`);
+    else if (plan.project_id) setScopeKey(`project:${plan.project_id}`);
+    else setScopeKey('all:all');
+    setSelectedPlanId(plan.id);
+  }, [requestedPlanId, data.floorplans]);
 
   const visibleDevices = useMemo(() => devicesForScope(data, scopeKey), [data, scopeKey]);
   const visibleDeviceIds = useMemo(() => new Set(visibleDevices.map((device) => device.id)), [visibleDevices]);
@@ -1857,6 +2042,9 @@ function MapDashboardPage({ session, data }) {
     if (!currentPlan) return [];
     return (data.floorplanAssets || []).filter((asset) => asset.floorplan_id === currentPlan.id);
   }, [data.floorplanAssets, currentPlan?.id]);
+  const selectedAsset = planAssets.find((asset) => asset.id === selectedAssetId) || null;
+  const selectedAssetDevice = selectedAsset?.device_id ? data.devices.find((item) => item.id === selectedAsset.device_id) : null;
+  const selectedAssetAlarm = selectedAssetDevice ? activeAlarmForDeviceId(data, selectedAssetDevice.id) : null;
 
   const placedDeviceIds = new Set(planAssets.filter((asset) => asset.device_id).map((asset) => asset.device_id));
   const unplacedDevices = visibleDevices.filter((device) => !placedDeviceIds.has(device.id));
@@ -1898,6 +2086,7 @@ function MapDashboardPage({ session, data }) {
       if (error) throw error;
       setPlanForm({ name: 'Main map', file: null });
       setSelectedPlanId(created.id);
+      setSearchParams({ plan: created.id });
       setCreateOpen(false);
       setMessage('Map created. Autosave is on. Place devices or draw the layout.');
       data.refresh();
@@ -1971,6 +2160,7 @@ function MapDashboardPage({ session, data }) {
   async function removeMapAsset(asset) {
     if (!window.confirm('Remove this item from the map? This does not delete the device.')) return;
     const { error } = await supabase.from('floorplan_assets').delete().eq('id', asset.id);
+    if (selectedAssetId === asset.id) setSelectedAssetId('');
     setMessage(error ? error.message : 'Removed from map.');
     data.refresh();
   }
@@ -2040,6 +2230,34 @@ function MapDashboardPage({ session, data }) {
     data.refresh();
   }
 
+  async function acknowledgeAlarm(alarm, note = 'Acknowledged from map') {
+    if (!alarm) return;
+    const now = new Date().toISOString();
+    const { error } = await supabase.from('alarm_events').update({
+      acknowledged_at: now,
+      acknowledged_by: session.user.id,
+      acknowledgement_note: note,
+      next_escalation_at: null,
+      updated_at: now,
+    }).eq('id', alarm.id);
+    await supabase.from('alarm_acknowledgements').insert({ alarm_id: alarm.id, user_id: session.user.id, action_type: 'acknowledge', note });
+    setMessage(error ? error.message : 'Alarm acknowledged. Escalation is paused unless the alarm is re-triggered.');
+    data.refresh();
+  }
+
+  async function snoozeAlarm(alarm, minutes = 15) {
+    if (!alarm) return;
+    const until = new Date(Date.now() + minutes * 60000).toISOString();
+    const { error } = await supabase.from('alarm_events').update({
+      snoozed_until: until,
+      next_escalation_at: until,
+      updated_at: new Date().toISOString(),
+    }).eq('id', alarm.id);
+    await supabase.from('alarm_acknowledgements').insert({ alarm_id: alarm.id, user_id: session.user.id, action_type: 'snooze', note: `Snoozed ${minutes} minutes`, snooze_until: until });
+    setMessage(error ? error.message : `Alarm snoozed for ${minutes} minutes.`);
+    data.refresh();
+  }
+
   return (
     <AppShell session={session} title="Map" data={data}>
       <section className="map-command-shell">
@@ -2053,7 +2271,7 @@ function MapDashboardPage({ session, data }) {
             </label>
             <label>
               <span>Map</span>
-              <select value={currentPlan?.id || ''} onChange={(e) => setSelectedPlanId(e.target.value)}>
+              <select value={currentPlan?.id || ''} onChange={(e) => { setSelectedPlanId(e.target.value); if (e.target.value) setSearchParams({ plan: e.target.value }); }}>
                 {plans.length ? plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>) : <option value="">No maps yet</option>}
               </select>
             </label>
@@ -2124,7 +2342,8 @@ function MapDashboardPage({ session, data }) {
                         className={`map-marker ${status}`}
                         style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
                         onPointerDown={(event) => beginDrag(event, asset)}
-                        title="Drag to move"
+                        onClick={(event) => { event.stopPropagation(); setSelectedAssetId(asset.id); }}
+                        title="Click for details · drag to move"
                       >
                         <span className="marker-dot" />
                         <strong>{asset.label || device?.nickname || device?.serial_number || 'Asset'}</strong>
@@ -2132,6 +2351,49 @@ function MapDashboardPage({ session, data }) {
                       </button>
                     );
                   })}
+                  {selectedAsset && (() => {
+                    const pos = draftPositions[selectedAsset.id] || { x: Number(selectedAsset.x ?? 50), y: Number(selectedAsset.y ?? 50) };
+                    const point = selectedAssetDevice ? primaryMapPoint(selectedAssetDevice, data) : null;
+                    const status = assetMapStatus(selectedAsset, selectedAssetDevice, data);
+                    return (
+                      <div className={`map-marker-detail ${status}`} style={{ left: `${Math.min(82, Number(pos.x) + 2)}%`, top: `${Math.max(4, Number(pos.y) - 2)}%` }}>
+                        <div className="marker-detail-head">
+                          <div>
+                            <strong>{selectedAsset.label || selectedAssetDevice?.nickname || selectedAssetDevice?.serial_number || 'Map item'}</strong>
+                            <small>{selectedAsset.asset_type || 'asset'} · {assetStatusText(selectedAsset, selectedAssetDevice, data)}</small>
+                          </div>
+                          <button type="button" onClick={() => setSelectedAssetId('')}>×</button>
+                        </div>
+                        {selectedAssetDevice ? (
+                          <>
+                            <div className="marker-detail-grid">
+                              <span>Serial</span><strong>{selectedAssetDevice.serial_number}</strong>
+                              <span>Model</span><strong>{selectedAssetDevice.model || 'Device'}</strong>
+                              <span>Live value</span><strong>{formatMetricPoint(point)}</strong>
+                              <span>Seen</span><strong>{displayDateTime(selectedAssetDevice.last_seen_at)}</strong>
+                            </div>
+                            {selectedAssetAlarm ? (
+                              <div className="marker-alarm-card">
+                                <StatusPill status={selectedAssetAlarm.alarm_state} />
+                                <strong>{metricLabel(selectedAssetAlarm.metric)} {selectedAssetAlarm.value ?? '—'}</strong>
+                                <small>{alarmActionStatus(selectedAssetAlarm)} · started {elapsedLabel(selectedAssetAlarm.started_at)}</small>
+                                <div className="inline-actions compact-actions">
+                                  <button className="secondary-button slim" type="button" onClick={() => acknowledgeAlarm(selectedAssetAlarm)}>Acknowledge</button>
+                                  <button className="ghost-button slim" type="button" onClick={() => snoozeAlarm(selectedAssetAlarm, 15)}>Snooze 15m</button>
+                                </div>
+                              </div>
+                            ) : <p className="muted small-note">No active alarm on this device.</p>}
+                            <NavLink className="primary-button slim detail-device-link" to={`/devices/${selectedAssetDevice.id}`}>Open device page</NavLink>
+                          </>
+                        ) : (
+                          <div className="marker-detail-grid">
+                            <span>Status</span><strong>{assetStatusText(selectedAsset, selectedAssetDevice, data)}</strong>
+                            <span>Position</span><strong>{Number(pos.x).toFixed(1)}%, {Number(pos.y).toFixed(1)}%</strong>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <div className="empty-state map-empty clean-map-empty">
@@ -2432,13 +2694,20 @@ function IngestPage({ session, data }) {
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [liveRunning, setLiveRunning] = useState(false);
+  const [liveMode, setLiveMode] = useState('all');
   const [liveCount, setLiveCount] = useState(0);
   const [liveNote, setLiveNote] = useState('');
   const latestJsonRef = useRef(jsonText);
   const liveTickRef = useRef(0);
-  const liveAlarmRef = useRef({ mode: 'ok', age: 0 });
+  const liveAlarmRef = useRef({});
+  const simulatorDevices = useMemo(() => (data.devices || [])
+    .filter((device) => device.verified_at)
+    .slice()
+    .sort((a, b) => String(a.serial_number || '').localeCompare(String(b.serial_number || ''))), [data.devices]);
+  const simulatorDevicesRef = useRef(simulatorDevices);
 
   useEffect(() => { latestJsonRef.current = jsonText; }, [jsonText]);
+  useEffect(() => { simulatorDevicesRef.current = simulatorDevices; }, [simulatorDevices]);
 
   function buildAlarmSample(type) {
     const base = (() => {
@@ -2470,78 +2739,99 @@ function IngestPage({ session, data }) {
     setJsonText(JSON.stringify(base, null, 2));
   }
 
-  function pressureScenario(tick) {
-    const state = liveAlarmRef.current;
-    const normalValue = () => randomBetween(-0.0015, 0.0015, 4).toFixed(4);
+  function pressureScenarioForSerial(serial, tick, index = 0) {
+    const serialKey = String(serial || '__current-json__');
+    const alarmStates = liveAlarmRef.current || {};
+    const current = alarmStates[serialKey] || { mode: 'ok', age: 0, room: (index % 10) + 1, sensor: (index % 5) + 1 };
+    const normalValue = () => randomBetween(-0.0024, 0.0022, 4).toFixed(4);
 
-    if (state.mode === 'high' || state.mode === 'low') {
-      state.age += 1;
-      if (state.age >= 2) {
-        const room = state.room || 1;
+    if (current.mode === 'high' || current.mode === 'low') {
+      const nextAge = (current.age || 0) + 1;
+      const room = current.room || ((index % 10) + 1);
+      const sensor = current.sensor || ((index % 5) + 1);
+
+      if (nextAge >= 3) {
         const value = normalValue();
-        liveAlarmRef.current = { mode: 'ok', age: 0, room };
+        alarmStates[serialKey] = { mode: 'ok', age: 0, room, sensor };
+        liveAlarmRef.current = alarmStates;
         return {
-          label: `Room ${room} OK alarm`,
+          label: `${serialKey} R${room}S${sensor} OK alarm`,
           room,
+          sensor,
           state: 'ok',
           value,
-          eventText: `PRESSURE R${room} S1 OK ALARM ${value} inWC`,
+          eventText: `PRESSURE R${room}S${sensor} OK ALARM ${value} inWC`,
         };
       }
 
-      const room = state.room || 1;
-      if (state.mode === 'high') {
-        const value = randomBetween(0.0061, 0.0095, 4).toFixed(4);
+      alarmStates[serialKey] = { ...current, age: nextAge };
+      liveAlarmRef.current = alarmStates;
+
+      if (current.mode === 'high') {
+        const value = randomBetween(0.055, 0.095, 4).toFixed(4);
         return {
-          label: `Room ${room} High alarm`,
+          label: `${serialKey} R${room}S${sensor} HIGH alarm`,
           room,
+          sensor,
           state: 'high',
           value,
-          eventText: `PRESSURE R${room} S1 HIGH ALARM ${value} inWC`,
+          eventText: `PRESSURE R${room}S${sensor} HIGH ALARM ${value} inWC`,
         };
       }
 
-      const value = randomBetween(-0.0095, -0.0061, 4).toFixed(4);
+      const value = randomBetween(-0.095, -0.045, 4).toFixed(4);
       return {
-        label: `Room ${room} Low alarm`,
+        label: `${serialKey} R${room}S${sensor} LOW alarm`,
         room,
+        sensor,
         state: 'low',
         value,
-        eventText: `PRESSURE R${room} S1 LOW ALARM ${value} inWC`,
+        eventText: `PRESSURE R${room}S${sensor} LOW ALARM ${value} inWC`,
       };
     }
 
-    const shouldAlarm = tick > 1 && (tick % 7 === 0 || Math.random() < 0.1);
+    const shouldAlarm = tick > 1 && (((tick + index) % (9 + (index % 5)) === 0) || Math.random() < 0.015);
     if (shouldAlarm) {
       const mode = Math.random() < 0.5 ? 'high' : 'low';
-      const room = Math.random() < 0.55 ? 1 : 2;
-      liveAlarmRef.current = { mode, age: 0, room };
+      const room = (index % 10) + 1;
+      const sensor = (index % 5) + 1;
+      alarmStates[serialKey] = { mode, age: 0, room, sensor };
+      liveAlarmRef.current = alarmStates;
+
       if (mode === 'high') {
-        const value = randomBetween(0.0061, 0.0095, 4).toFixed(4);
+        const value = randomBetween(0.055, 0.095, 4).toFixed(4);
         return {
-          label: `Room ${room} High alarm`,
+          label: `${serialKey} R${room}S${sensor} HIGH alarm`,
           room,
+          sensor,
           state: 'high',
           value,
-          eventText: `PRESSURE R${room} S1 HIGH ALARM ${value} inWC`,
+          eventText: `PRESSURE R${room}S${sensor} HIGH ALARM ${value} inWC`,
         };
       }
-      const value = randomBetween(-0.0095, -0.0061, 4).toFixed(4);
+
+      const value = randomBetween(-0.095, -0.045, 4).toFixed(4);
       return {
-        label: `Room ${room} Low alarm`,
+        label: `${serialKey} R${room}S${sensor} LOW alarm`,
         room,
+        sensor,
         state: 'low',
         value,
-        eventText: `PRESSURE R${room} S1 LOW ALARM ${value} inWC`,
+        eventText: `PRESSURE R${room}S${sensor} LOW ALARM ${value} inWC`,
       };
     }
 
     return {
       label: 'Interval / OK',
       room: null,
+      sensor: null,
       state: 'ok',
       eventText: null,
     };
+  }
+
+  function pressureScenario(tick) {
+    return pressureScenarioForSerial('__current-json__', tick, 0);
   }
 
   function buildLivePayload() {
@@ -2629,42 +2919,78 @@ function IngestPage({ session, data }) {
     };
   }
 
-  async function postPayload(payload) {
+  function buildLivePayloadForDevice(device, index, tick) {
+    const serial = String(device.serial_number || device.unique_id || device.id || `SIM-${index + 1}`);
+    const jobNo = String(device.last_job_no || 'DEMO-JOB');
+    const room = (index % 10) + 1;
+    const sensor = (index % 5) + 1;
+    const pressure = pressureScenarioForSerial(serial, tick, index);
+    const common = {
+      unique_id: serial,
+      JobNo: jobNo,
+      TS: deviceTimestamp(),
+    };
+
+    if (pressure.eventText) {
+      return {
+        ...common,
+        RoomNo: String(pressure.room || room),
+        Event: pressure.eventText,
+        UpLim: '0.0500 inWC',
+        LowLim: '-0.0400 inWC',
+        _simulated_alarm_note: pressure.label,
+      };
+    }
+
+    const pNormal = randomBetween(-0.024, -0.006, 4).toFixed(4);
+    const temp = randomBetween(68, 74, 1).toFixed(1);
+    const humidity = randomBetween(38, 56, 1).toFixed(1);
+    const particles = randomBetween(10, 90, 1).toFixed(1);
+    const ach = randomBetween(4, 12, 1).toFixed(1);
+
+    return {
+      ...common,
+      Count: '5',
+      RoomNo1: String(room),
+      Event1: `PRESSURE R${room}S${sensor} INTERVAL ${pNormal} inWC`,
+      UpLim1: '0.0500 inWC',
+      LowLim1: '-0.0400 inWC',
+      RoomNo2: String(room),
+      Event2: `TEMPERATURE R${room}S${sensor} INTERVAL ${temp} F`,
+      UpLim2: '80 F',
+      LowLim2: '60 F',
+      RoomNo3: String(room),
+      Event3: `HUMIDITY R${room}S${sensor} INTERVAL ${humidity} %`,
+      UpLim3: '70 %',
+      LowLim3: '25 %',
+      RoomNo4: String(room),
+      Event4: `PARTICLE R${room}S${sensor} INTERVAL ${particles} µg/m³`,
+      UpLim4: '250 µg/m³',
+      LowLim4: '0 µg/m³',
+      RoomNo5: String(room),
+      Event5: `ACH R${room}S${sensor} INTERVAL ${ach} m/s`,
+      UpLim5: '100 m/s',
+      LowLim5: '0.01 m/s',
+      _simulated_alarm_note: `Interval / OK for ${serial}`,
+    };
+  }
+
+  async function postPayload(payload, options = {}) {
+    const { showResult = true, refresh = true } = options;
     const bodyText = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
     const res = await fetch('/.netlify/functions/ingest-device', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-ingest-secret': secret },
       body: bodyText,
     });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || 'Ingest failed');
-    setResult(body);
-    data.refresh();
+    let body = null;
+    try { body = await res.json(); } catch { body = { error: await res.text() }; }
+    if (!res.ok) throw new Error(body?.error || 'Ingest failed');
+    if (showResult) setResult(body);
+    if (refresh) data.refresh();
     return body;
   }
 
-
-  function currentPayloadSerial() {
-    try {
-      const payload = JSON.parse(jsonText || '{}');
-      return String(payload.unique_id || payload.serial || payload.serial_number || '').trim();
-    } catch {
-      return '';
-    }
-  }
-
-  async function verifyDeviceForTesting() {
-    setError('');
-    setResult(null);
-    const serial = currentPayloadSerial();
-    if (!serial) return setError('Enter a JSON payload with unique_id first.');
-    const device = data.devices.find((item) => item.serial_number === serial);
-    if (!device) return setError(`Serial ${serial} is not in your visible devices. Add it on the Devices page first.`);
-    const { error: updateError } = await supabase.from('devices').update({ verified_at: new Date().toISOString() }).eq('id', device.id);
-    if (updateError) return setError(updateError.message);
-    setResult({ ok: true, serial, deviceStatus: 'verified', readingCount: 0, testVerified: true });
-    data.refresh();
-  }
 
   async function ingest(e) {
     e.preventDefault();
@@ -2684,9 +3010,37 @@ function IngestPage({ session, data }) {
     async function sendLive() {
       if (stopped) return;
       setError('');
-      const payload = buildLivePayload();
-      setJsonText(JSON.stringify(payload, null, 2));
       try {
+        if (liveMode === 'all') {
+          const devices = simulatorDevicesRef.current || [];
+          if (!devices.length) throw new Error('No verified visible devices found. Add or verify devices first.');
+          liveTickRef.current += 1;
+          const tick = liveTickRef.current;
+          const payloads = devices.map((device, index) => buildLivePayloadForDevice(device, index, tick));
+          setJsonText(JSON.stringify(payloads[0], null, 2));
+
+          const results = await Promise.allSettled(payloads.map((payload) => postPayload(payload, { showResult: false, refresh: false })));
+          const successful = results.filter((item) => item.status === 'fulfilled');
+          const failed = results.filter((item) => item.status === 'rejected');
+          const alarmEvents = payloads.filter((payload) => String(payload.Event || '').toUpperCase().includes('ALARM')).length;
+
+          if (successful.length > 0) {
+            setLiveCount((count) => count + successful.length);
+            setResult({ ok: true, serial: `${successful.length} devices`, readingCount: successful.length, deviceStatus: 'live batch' });
+            setLiveNote(`Last batch sent at ${new Date().toLocaleTimeString()}: ${successful.length}/${devices.length} devices updated. ${alarmEvents} alarm event${alarmEvents === 1 ? '' : 's'}.`);
+            data.refresh();
+          }
+
+          if (failed.length > 0) {
+            const firstError = failed[0].reason?.message || 'Some device ingests failed.';
+            setError(`${failed.length}/${devices.length} device ingest request${failed.length === 1 ? '' : 's'} failed. ${firstError}`);
+            if (successful.length === 0) setLiveRunning(false);
+          }
+          return;
+        }
+
+        const payload = buildLivePayload();
+        setJsonText(JSON.stringify(payload, null, 2));
         const body = await postPayload(payload);
         setLiveCount((count) => count + 1);
         setLiveNote(`Last live sample sent at ${new Date().toLocaleTimeString()} for serial ${body.serial}. Scenario: ${payload._simulated_alarm_note || 'Interval / OK'}.`);
@@ -2702,7 +3056,7 @@ function IngestPage({ session, data }) {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [liveRunning, secret]);
+  }, [liveRunning, secret, liveMode]);
 
   return (
     <AppShell session={session} title="Live Ingest" data={data}>
@@ -2722,12 +3076,20 @@ function IngestPage({ session, data }) {
           </div>
           <StatusPill status={liveRunning ? 'connected' : 'ok'} />
         </div>
-        <p className="muted">Start this while the page is open to send believable pressure, temperature, humidity, particle, and ACH readings once every minute. Most samples are normal INTERVAL data, but the simulator will occasionally send <strong>HIGH ALARM</strong> or <strong>LOW ALARM</strong>, then send <strong>OK ALARM</strong> after the pressure returns to range.</p>
+        <p className="muted">Start this while the page is open to send believable pressure, temperature, humidity, particle, and ACH readings once every minute. Use <strong>All verified devices</strong> to update every visible verified monitor at once. Most samples are normal INTERVAL data, but the simulator will occasionally send <strong>HIGH ALARM</strong> or <strong>LOW ALARM</strong>, then send <strong>OK ALARM</strong> after the pressure returns to range.</p>
+        <div className="quick-buttons">
+          <button className={liveMode === 'all' ? 'primary-button' : 'secondary-button'} type="button" onClick={() => setLiveMode('all')} disabled={liveRunning}>
+            All verified devices ({simulatorDevices.length})
+          </button>
+          <button className={liveMode === 'single' ? 'primary-button' : 'secondary-button'} type="button" onClick={() => setLiveMode('single')} disabled={liveRunning}>
+            Current JSON only
+          </button>
+        </div>
         <div className="quick-buttons">
           <button className={liveRunning ? 'danger-button' : 'primary-button'} type="button" onClick={() => setLiveRunning((running) => !running)}>
-            {liveRunning ? 'Stop live data' : 'Start live data'}
+            {liveRunning ? 'Stop live data' : liveMode === 'all' ? `Start all ${simulatorDevices.length || ''} devices` : 'Start current device'}
           </button>
-          <span className="live-count">Sent {liveCount} live sample{liveCount === 1 ? '' : 's'}</span>
+          <span className="live-count">Sent {liveCount} device sample{liveCount === 1 ? '' : 's'}</span>
         </div>
         {liveNote && <div className="alert info">{liveNote}</div>}
       </section>
@@ -2738,16 +3100,15 @@ function IngestPage({ session, data }) {
           <button className="secondary-button" type="button" onClick={() => loadSample('high')}>High alarm sample</button>
           <button className="secondary-button" type="button" onClick={() => loadSample('low')}>Low alarm sample</button>
           <button className="secondary-button" type="button" onClick={() => loadSample('ok')}>OK alarm sample</button>
-          <button className="primary-button" type="button" onClick={verifyDeviceForTesting}>Verify device for testing</button>
         </div>
-        <p className="muted small-note">Verify Device only lives on this Ingest page for internal testing. Later this page can be hidden from normal users.</p>
+        <p className="muted small-note">This is an internal telemetry simulator, not proof of physical device ownership. New devices can only be verified by signing in from the monitor.</p>
         <form onSubmit={ingest} className="form-stack">
           <label>Ingest secret<input value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="DEVICE_INGEST_SECRET" /></label>
           <label>Device JSON<textarea value={jsonText} onChange={(e) => setJsonText(e.target.value)} rows="16" /></label>
           <button className="primary-button">Post to live ingest endpoint</button>
         </form>
         {error && <div className="alert danger">{error}</div>}
-        {result && <div className="alert info">{result.testVerified ? `Verified test device ${result.serial}.` : `Ingested ${result.readingCount} reading(s) for serial ${result.serial}. Device status: ${result.deviceStatus}`}</div>}
+        {result && <div className="alert info">{`Ingested ${result.readingCount} reading(s) for serial ${result.serial}. Device status: ${result.deviceStatus}`}</div>}
       </section>
 
       <section className="panel">
@@ -2757,6 +3118,175 @@ function IngestPage({ session, data }) {
     </AppShell>
   );
 }
+
+function EscalationPage({ session, data }) {
+  const [message, setMessage] = useState('');
+  const [contactForm, setContactForm] = useState({ name: '', email: '', phone: '', level_number: 3, push: false, email_on: true, sms: false });
+  const [levelEdits, setLevelEdits] = useState({});
+  const policy = (data.escalationPolicies || []).find((item) => item.created_by === session.user.id && !item.device_id && !item.company_id) || (data.escalationPolicies || [])[0] || null;
+  const levels = policy
+    ? (data.escalationLevels || []).filter((level) => level.policy_id === policy.id).sort((a, b) => Number(a.level_number) - Number(b.level_number))
+    : defaultEscalationLevelsForUi();
+  const contacts = policy ? (data.escalationContacts || []).filter((contact) => contact.policy_id === policy.id && contact.active !== false) : [];
+  const activeAlarms = (data.alarms || []).filter((alarm) => !alarm.resolved_at);
+  const recentLogs = (data.logs || []).filter((log) => log.escalation_level).slice(0, 20);
+
+  async function createDefaultPolicy() {
+    setMessage('');
+    const { data: created, error } = await supabase.from('alarm_escalation_policies').insert({
+      name: 'Default 5-level escalation',
+      created_by: session.user.id,
+      enabled: true,
+      repeat_minutes: 30,
+      require_ack_note: false,
+      pause_on_ack: true,
+    }).select().single();
+    if (error) return setMessage(error.message);
+    const rows = defaultEscalationLevelsForUi().map((level) => ({
+      policy_id: created.id,
+      level_number: level.level_number,
+      label: level.label,
+      delay_minutes: level.delay_minutes,
+      channels: { push: true, email: level.level_number >= 3, sms: false },
+    }));
+    const { error: levelError } = await supabase.from('alarm_escalation_levels').insert(rows);
+    setMessage(levelError ? levelError.message : 'Default escalation policy created. Add contacts for levels 3-5 when ready.');
+    data.refresh();
+  }
+
+  async function saveLevel(level) {
+    const edited = levelEdits[level.id] || {};
+    const delay = Number(edited.delay_minutes ?? level.delay_minutes ?? 0);
+    const label = String(edited.label ?? level.label ?? '').trim() || `Level ${level.level_number}`;
+    const { error } = await supabase.from('alarm_escalation_levels').update({ label, delay_minutes: delay, updated_at: new Date().toISOString() }).eq('id', level.id);
+    setMessage(error ? error.message : `Level ${level.level_number} saved.`);
+    data.refresh();
+  }
+
+  async function addContact(e) {
+    e.preventDefault();
+    if (!policy) return setMessage('Create the default policy first.');
+    if (!contactForm.name.trim() && !contactForm.email.trim() && !contactForm.phone.trim()) return setMessage('Add at least a name, email, or phone.');
+    const { error } = await supabase.from('alarm_escalation_contacts').insert({
+      policy_id: policy.id,
+      level_number: Number(contactForm.level_number),
+      name: contactForm.name.trim() || null,
+      email: contactForm.email.trim() || null,
+      phone: contactForm.phone.trim() || null,
+      channels: { push: contactForm.push, email: contactForm.email_on, sms: contactForm.sms },
+      active: true,
+      created_by: session.user.id,
+    });
+    setMessage(error ? error.message : 'Escalation contact added.');
+    if (!error) setContactForm({ name: '', email: '', phone: '', level_number: 3, push: false, email_on: true, sms: false });
+    data.refresh();
+  }
+
+  async function removeContact(contact) {
+    const { error } = await supabase.from('alarm_escalation_contacts').update({ active: false, updated_at: new Date().toISOString() }).eq('id', contact.id);
+    setMessage(error ? error.message : 'Contact removed from escalation.');
+    data.refresh();
+  }
+
+  async function acknowledgeAlarm(alarm) {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from('alarm_events').update({ acknowledged_at: now, acknowledged_by: session.user.id, acknowledgement_note: 'Acknowledged from escalation page', next_escalation_at: null, updated_at: now }).eq('id', alarm.id);
+    await supabase.from('alarm_acknowledgements').insert({ alarm_id: alarm.id, user_id: session.user.id, action_type: 'acknowledge', note: 'Acknowledged from escalation page' });
+    setMessage(error ? error.message : 'Alarm acknowledged.');
+    data.refresh();
+  }
+
+  async function snoozeAlarm(alarm, minutes) {
+    const until = new Date(Date.now() + minutes * 60000).toISOString();
+    const { error } = await supabase.from('alarm_events').update({ snoozed_until: until, next_escalation_at: until, updated_at: new Date().toISOString() }).eq('id', alarm.id);
+    await supabase.from('alarm_acknowledgements').insert({ alarm_id: alarm.id, user_id: session.user.id, action_type: 'snooze', note: `Snoozed ${minutes} minutes`, snooze_until: until });
+    setMessage(error ? error.message : `Alarm snoozed ${minutes} minutes.`);
+    data.refresh();
+  }
+
+  return (
+    <AppShell session={session} title="Escalation" data={data}>
+      <section className="hero-card compact-hero escalation-hero">
+        <div>
+          <p className="eyebrow">Alarm escalation</p>
+          <h1>Five-level alarm messaging.</h1>
+          <p className="muted">Alarms notify the device owner first, then climb to admins, site leads, safety contacts, and emergency contacts while the alarm remains active.</p>
+        </div>
+        <div className="escalation-hero-actions">
+          {!policy && <button className="primary-button" type="button" onClick={createDefaultPolicy}>Create default policy</button>}
+          {policy && <span className="status-pill connected">{policy.enabled ? 'Enabled' : 'Disabled'}</span>}
+        </div>
+      </section>
+
+      {message && <div className={message.toLowerCase().includes('error') || message.toLowerCase().includes('violates') ? 'alert danger' : 'alert info'}>{message}</div>}
+
+      <section className="escalation-layout">
+        <div className="panel escalation-policy-panel">
+          <div className="section-head"><div><h2>Escalation ladder</h2><span>{policy ? policy.name : 'Create the default policy to save changes'}</span></div></div>
+          <div className="escalation-level-list">
+            {levels.map((level) => {
+              const edit = levelEdits[level.id] || {};
+              const levelContacts = contacts.filter((contact) => Number(contact.level_number) === Number(level.level_number));
+              return (
+                <div className="escalation-level-card" key={level.id || level.level_number}>
+                  <div className="level-badge">L{level.level_number}</div>
+                  <div className="level-main">
+                    {policy ? <input value={edit.label ?? level.label ?? ''} onChange={(e) => setLevelEdits({ ...levelEdits, [level.id]: { ...edit, label: e.target.value } })} /> : <strong>{level.label}</strong>}
+                    <small>{Number(level.delay_minutes || 0) === 0 ? 'Immediately when alarm starts' : `If still active after ${level.delay_minutes} minutes`}</small>
+                    <div className="level-contact-chips">
+                      {levelContacts.length ? levelContacts.map((contact) => <span key={contact.id}>{contact.name || contact.email || contact.phone}</span>) : <em>No manual contacts yet</em>}
+                    </div>
+                  </div>
+                  {policy && <div className="level-edit-actions"><label>Delay min<input type="number" min="0" value={edit.delay_minutes ?? level.delay_minutes ?? 0} onChange={(e) => setLevelEdits({ ...levelEdits, [level.id]: { ...edit, delay_minutes: e.target.value } })} /></label><button className="secondary-button slim" type="button" onClick={() => saveLevel(level)}>Save</button></div>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <aside className="panel escalation-side-panel">
+          <h2>Add contact</h2>
+          <p className="muted">Use this for site leads, infection control, safety, or emergency contacts. Phone/SMS is queued for the future Plivo integration.</p>
+          <form className="form-stack compact-form" onSubmit={addContact}>
+            <label>Level<select value={contactForm.level_number} onChange={(e) => setContactForm({ ...contactForm, level_number: e.target.value })}>{[1,2,3,4,5].map((level) => <option key={level} value={level}>Level {level}</option>)}</select></label>
+            <label>Name<input value={contactForm.name} onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })} placeholder="Site supervisor" /></label>
+            <label>Email<input type="email" value={contactForm.email} onChange={(e) => setContactForm({ ...contactForm, email: e.target.value })} placeholder="person@example.com" /></label>
+            <label>Phone<input value={contactForm.phone} onChange={(e) => setContactForm({ ...contactForm, phone: e.target.value })} placeholder="+1 555 555 5555" /></label>
+            <div className="check-row"><label><input type="checkbox" checked={contactForm.email_on} onChange={(e) => setContactForm({ ...contactForm, email_on: e.target.checked })} /> Email</label><label><input type="checkbox" checked={contactForm.sms} onChange={(e) => setContactForm({ ...contactForm, sms: e.target.checked })} /> SMS</label></div>
+            <button className="primary-button" disabled={!policy}>Add contact</button>
+          </form>
+          <div className="contact-list">
+            {contacts.length ? contacts.map((contact) => <div className="contact-row" key={contact.id}><div><strong>L{contact.level_number} · {contact.name || 'Contact'}</strong><small>{contact.email || 'No email'} {contact.phone ? `· ${contact.phone}` : ''}</small></div><button type="button" className="ghost-button slim" onClick={() => removeContact(contact)}>Remove</button></div>) : <p className="muted">No manual contacts yet.</p>}
+          </div>
+        </aside>
+      </section>
+
+      <section className="panel">
+        <div className="section-head"><div><h2>Active alarm escalations</h2><span>{activeAlarms.length} active</span></div></div>
+        <div className="escalation-alarm-list">
+          {activeAlarms.length ? activeAlarms.map((alarm) => {
+            const device = data.devices.find((item) => item.id === alarm.device_id);
+            return (
+              <div className="escalation-alarm-row" key={alarm.id}>
+                <StatusPill status={alarm.alarm_state} />
+                <div><strong>{device?.nickname || device?.serial_number || 'Device'} · {metricLabel(alarm.metric)} {alarm.value ?? '—'}</strong><small>{alarmActionStatus(alarm)} · started {displayDateTime(alarm.started_at)}</small></div>
+                <div className="inline-actions compact-actions"><button className="secondary-button slim" type="button" onClick={() => acknowledgeAlarm(alarm)}>Acknowledge</button><button className="ghost-button slim" type="button" onClick={() => snoozeAlarm(alarm, 15)}>Snooze 15m</button><NavLink className="ghost-button slim" to={`/devices/${alarm.device_id}`}>Device</NavLink></div>
+              </div>
+            );
+          }) : <p className="muted">No active alarms right now.</p>}
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="section-head"><div><h2>Recent escalation messages</h2><span>{recentLogs.length} logs</span></div></div>
+        <div className="notification-log-grid">
+          {recentLogs.length ? recentLogs.map((log) => <div className="log-card" key={log.id}><strong>Level {log.escalation_level} · {log.channel}</strong><small>{log.alarm_state} · {log.status} · {displayDateTime(log.created_at)}</small></div>) : <p className="muted">Escalation notifications will appear here after an alarm starts.</p>}
+        </div>
+      </section>
+    </AppShell>
+  );
+}
+
 
 function SettingsPage({ session, data, themeMode, setThemeMode, resolvedTheme }) {
   return (
@@ -2769,15 +3299,21 @@ function SettingsPage({ session, data, themeMode, setThemeMode, resolvedTheme })
         <div className="alert info">Current active theme: <strong>{resolvedTheme === 'dark' ? 'Dark' : 'Light'}</strong>.</div>
       </section>
       <section className="panel">
+        <p className="eyebrow">Alarm escalation</p>
+        <h1>Configure escalating messages.</h1>
+        <p className="muted">Set Level 1 through Level 5 contacts, delays, acknowledgements, and snooze behavior.</p>
+        <NavLink className="primary-button slim" to="/escalation">Open escalation setup</NavLink>
+      </section>
+      <section className="panel">
         <p className="eyebrow">Cloud setup</p>
-        <h1>Abatement Link v2.10</h1>
+        <h1>Abatement Link v2.36</h1>
         <p>This build uses Supabase Auth, Supabase Postgres, Supabase Realtime, and a Netlify Function for device JSON ingest.</p>
         <div className="alert info">SMS is intentionally not functional yet. The database/UI is ready for the future Plivo integration. Support uses the Freshdesk link and MonSuite opens at monsuite.netlify.app by default.</div>
       </section>
       <section className="panel">
         <h2>Required setup</h2>
         <ol className="roadmap">
-          <li>Run <code>database/abatement-link-supabase-schema.sql</code> in Supabase SQL Editor.</li>
+          <li>For an existing installation, first back up Supabase and run the read-only <code>database/v2-35-read-only-schema-preflight.sql</code>. Apply only missing SQL migrations in order, using the deployment checklist. Run the base schema only for a fresh installation.</li>
           <li>Add Netlify env vars from <code>.env.example</code>.</li>
           <li>Enable email/password auth in Supabase.</li>
           <li>Deploy and test with the Ingest page.</li>
@@ -2829,5 +3365,5 @@ export default function App() {
   if (!isSupabaseConfigured) return <ConfigMissing />;
   if (loading) return <main className="login-screen"><section className="login-card"><BrandWordmark className="login-logo" variant="tagline" /><h1>Loading…</h1></section></main>;
 
-  return <Routes><Route path="/login" element={<AuthPage session={session} />} /><Route path="/" element={<Protected session={session}><DashboardPage session={session} data={data} /></Protected>} /><Route path="/devices" element={<Protected session={session}><DevicesPage session={session} data={data} /></Protected>} /><Route path="/devices/:deviceId" element={<Protected session={session}><DevicePage session={session} data={data} /></Protected>} /><Route path="/devices/:deviceId/notifications" element={<Protected session={session}><NotificationsPage session={session} data={data} /></Protected>} /><Route path="/map" element={<Protected session={session}><MapDashboardPage session={session} data={data} /></Protected>} /><Route path="/projects" element={<Protected session={session}><ProjectsPage session={session} data={data} /></Protected>} /><Route path="/projects/:projectId" element={<Protected session={session}><ProjectPage session={session} data={data} /></Protected>} /><Route path="/companies" element={<Protected session={session}><CompaniesPage session={session} data={data} /></Protected>} /><Route path="/ingest" element={<Protected session={session}><IngestPage session={session} data={data} /></Protected>} /><Route path="/settings" element={<Protected session={session}><SettingsPage session={session} data={data} themeMode={themeMode} setThemeMode={setThemeMode} resolvedTheme={resolvedTheme} /></Protected>} /><Route path="*" element={<Navigate to="/" replace />} /></Routes>;
+  return <Routes><Route path="/login" element={<AuthPage session={session} />} /><Route path="/" element={<Protected session={session}><DashboardPage session={session} data={data} /></Protected>} /><Route path="/devices" element={<Protected session={session}><DevicesPage session={session} data={data} /></Protected>} /><Route path="/devices/:deviceId" element={<Protected session={session}><DevicePage session={session} data={data} /></Protected>} /><Route path="/devices/:deviceId/notifications" element={<Protected session={session}><NotificationsPage session={session} data={data} /></Protected>} /><Route path="/map" element={<Protected session={session}><MapDashboardPage session={session} data={data} /></Protected>} /><Route path="/projects" element={<Protected session={session}><ProjectsPage session={session} data={data} /></Protected>} /><Route path="/projects/:projectId" element={<Protected session={session}><ProjectPage session={session} data={data} /></Protected>} /> <Route path="/projects/:projectId/workspace" element={<Protected session={session}><AppShell session={session} title="Project Workspace" data={data}><ProjectWorkspacePage session={session} data={data} /></AppShell></Protected>} /> <Route path="/facilities" element={<Protected session={session}><AppShell session={session} title="Facilities" data={data}><FacilitiesPage session={session} data={data} /></AppShell></Protected>} /> <Route path="/easy-compliance" element={<Protected session={session}><AppShell session={session} title="Easy Compliance" data={data}><EasyCompliancePage session={session} data={data} /></AppShell></Protected>} /><Route path="/integrations" element={<Protected session={session}><AppShell session={session} title="Integrations" data={data}><IntegrationsPage session={session} data={data} /></AppShell></Protected>} /><Route path="/companies" element={<Protected session={session}><CompaniesPage session={session} data={data} /></Protected>} /><Route path="/ingest" element={<Protected session={session}><IngestPage session={session} data={data} /></Protected>} /><Route path="/escalation" element={<Protected session={session}><EscalationPage session={session} data={data} /></Protected>} /><Route path="/settings" element={<Protected session={session}><SettingsPage session={session} data={data} themeMode={themeMode} setThemeMode={setThemeMode} resolvedTheme={resolvedTheme} /></Protected>} /><Route path="*" element={<Navigate to="/" replace />} /></Routes>;
 }

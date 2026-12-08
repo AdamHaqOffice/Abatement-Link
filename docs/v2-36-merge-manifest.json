@@ -1,0 +1,111 @@
+{
+  "release": "Abatement Link v2.36.0",
+  "status": "local release candidate - not deployed / production validated",
+  "baseline_sha256": "bcc5c24e76aa06f028092b0ca610d0a35dd8bf80291bbecb46f393bac750c0b5",
+  "firmware_patch_sha256": "c2dc020e5cab39fd8f9a3cadb1c9ff133a01e45730f7cdcff974b6491e8e8ab0",
+  "all_v235_files_preserved": true,
+  "removed_files": [],
+  "sql_migrations_changed": false,
+  "new_sql_migrations": [],
+  "validation": {
+    "node_version": "22.16.0",
+    "source_preflight": "pass",
+    "node_tests": {
+      "passed": 66,
+      "failed": 0,
+      "skipped": 3,
+      "total": 69
+    },
+    "vite_build": "not run successfully: missing local npm dependencies; requires GitHub release-branch CI",
+    "hardware_test": "not performed",
+    "live_supabase": "not tested"
+  },
+  "changes": [
+    {
+      "file": "README.md",
+      "action": "modified",
+      "sha256": "77625466758993f9cd1a8c214730b075f3cdceb5c93f775ea61a637a147be653"
+    },
+    {
+      "file": "docs/DEPLOY-CHECKLIST-V2-36.md",
+      "action": "added",
+      "sha256": "4146948af340449f130647c7d14f945c6c90b1f5f9d3e0076d3f434d4611243c"
+    },
+    {
+      "file": "docs/RELEASE-NOTES-V2-36.md",
+      "action": "added",
+      "sha256": "1cd011672cb1763452f40e98a7b69c8dad8e62e43651ab66caaba5b91cfa0ec4"
+    },
+    {
+      "file": "docs/v2-36-firmware-integration-notes.md",
+      "action": "added",
+      "sha256": "ed20dd3fc60e160206e376c2944020e97e5e18e3aed4ebb9319fa3b9114643fe"
+    },
+    {
+      "file": "docs/v2-36-firmware-protocol-matrix.md",
+      "action": "added",
+      "sha256": "f4ba96979e06f8859707977ff008f38197084f33d551b21e08aac1a3e38c4350"
+    },
+    {
+      "file": "docs/v2-36-firmware-readiness-README.md",
+      "action": "added",
+      "sha256": "0f93fae311d3ca2e6348b58b84ce75e5727a0ed7568dfdcdf0c94d623ad79905"
+    },
+    {
+      "file": "package.json",
+      "action": "modified",
+      "sha256": "2f9c5ddeb61753b55392c771d5d47c68e34c501e651174d699030b316e25f17b"
+    },
+    {
+      "file": "scripts/release-preflight.mjs",
+      "action": "modified",
+      "sha256": "10a34e950934e8c7eefbfe7949918e616fcb438d2d9510fc722d3f9d23371d18"
+    },
+    {
+      "file": "src/App.jsx",
+      "action": "modified",
+      "sha256": "386a9bd5cf5268197e9333ce753d9ec32ab2625e47f19c0bb9c600ababcbd65c"
+    },
+    {
+      "file": "src/components/DeviceConnectionReadiness.css",
+      "action": "added",
+      "sha256": "1733e02f50c8ad88f319c40579cd15a625bc4207f8c72cb25ed2cb0d9df5e4a4"
+    },
+    {
+      "file": "src/components/DeviceConnectionReadiness.jsx",
+      "action": "added",
+      "sha256": "719d5a5c0855cd7dfd8cf5a396cfcb10d48766be178aa891b919d6d44f0a00fe"
+    },
+    {
+      "file": "src/lib/deviceConnectionReadiness.mjs",
+      "action": "added",
+      "sha256": "5b363c133e1209b3043cb491025d0f4944a26a76bfbf49f6f3dde17b5807478f"
+    },
+    {
+      "file": "tests/firmware-sanitizer.test.mjs",
+      "action": "added",
+      "sha256": "ddbe030e042c478f02fe02a23fb3e1fa79011a6ca618ee6ea074c2b25f8a672c"
+    },
+    {
+      "file": "tests/firmware-ui-integration.test.mjs",
+      "action": "added",
+      "sha256": "b8195a220db186e84f4bc581fb0ed5d5a9f481747292060bf26efdc6729d9845"
+    },
+    {
+      "file": "tests/readiness.test.mjs",
+      "action": "added",
+      "sha256": "0915154534ca588500a273b1502fbb6a04cd8ca45e3478d0597083af836955ac"
+    },
+    {
+      "file": "tests/release-hardening.test.mjs",
+      "action": "modified",
+      "sha256": "95608241b00a080479c023878d28746a582b35d686da06b710b1870be09de11d"
+    },
+    {
+      "file": "tools/inspect-firmware-capture.mjs",
+      "action": "added",
+      "sha256": "9eb7ef3edefda88caa6fceb5a6233ad95d8a33c38e40c44f272dc70b226ffaab"
+    }
+  ],
+  "source_notes": "See docs/RELEASE-NOTES-V2-36.md and docs/DEPLOY-CHECKLIST-V2-36.md"
+}
