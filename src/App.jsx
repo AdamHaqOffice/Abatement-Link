@@ -1,7 +1,7 @@
 import IntegrationsPage from './IntegrationsPage.jsx';
 import DeviceConnectionReadiness from './components/DeviceConnectionReadiness.jsx';
 import { FacilitiesPage, EasyCompliancePage, ProjectWorkspacePage } from './ExpansionPages.jsx';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { supabase, isSupabaseConfigured } from './lib/supabaseClient.js';
 import { connectionStatus, metricIcon, metricLabel } from './utils/parseDevicePayload.js';

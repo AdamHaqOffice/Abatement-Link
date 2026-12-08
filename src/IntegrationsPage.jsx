@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 const INITIAL = { name:'',project_id:'',device_scope:'all',device_id:'',method:'push',destination_system:'',destination_url:'',auth_type:'none',auth_header:'x-api-key',auth_secret:'',frequency:'manual',fields:['device_info','pressure','active_alarms','project_info'],expires_days:90 };
 const FIELDS = [
