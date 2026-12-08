@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { supabase } from './lib/supabaseClient.js';
 import { DocumentsPanel, CollaboratorsPanel, CloseoutPanel, ReportBrandingPanel } from './ProjectOperations.jsx';

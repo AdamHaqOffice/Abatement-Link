@@ -1,6 +1,6 @@
 {
   "name": "abatement-link-v2-36-firmware-readiness",
-  "version": "2.36.0",
+  "version": "2.36.1",
   "private": true,
   "type": "module",
   "scripts": {
