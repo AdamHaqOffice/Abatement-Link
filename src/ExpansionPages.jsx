@@ -1,3 +1,4 @@
+import ReportWorkbench from './ReportWorkbench.jsx';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { supabase } from './lib/supabaseClient.js';
@@ -18,7 +19,6 @@ const STARTER_QUESTIONS = [
  {id:'notes',text:'Inspection notes / corrective action details',type:'text',required:false}
 ];
 function shortDate(iso){return iso?new Date(iso).toLocaleString():'—';}
-function todayRange(){const e=new Date(),s=new Date(e.getTime()-86400000);return {from:s.toISOString().slice(0,16),to:e.toISOString().slice(0,16)};}
 function Panel({title,children,sub}) {return <section className="panel expansion-panel"><div className="expansion-panel-head"><h2>{title}</h2>{sub&&<p className="muted">{sub}</p>}</div>{children}</section>}
 function Notice({error,message}){return <>{error&&<div className="alert danger" role="alert">{error}</div>}{message&&<div className="alert info" role="status">{message}</div>}</>}
 function Button({children,onClick,disabled=false,variant='secondary',type='button'}){return <button type={type} disabled={disabled} onClick={onClick} className={variant==='primary'?'primary-button':'secondary-button'}>{children}</button>}
@@ -29,7 +29,6 @@ async function reportRequest(session,body,format='preview'){
  if(!response.ok){const err=await response.json().catch(()=>({}));throw new Error(err.error||`Report request failed (${response.status})`);}
  return response;
 }
-function downloadBlob(blob,file){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=file;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 function assignedIds(data,projectId){return new Set((data.projectAssets||[]).filter(a=>a.project_id===projectId && !a.removed_at).map(a=>a.device_id));}
 
 export function FacilitiesPage({session,data}) {
@@ -42,28 +41,29 @@ export function FacilitiesPage({session,data}) {
   rs.forEach(check);setFacilities(rs[0].data||[]);setBuildings(rs[1].data||[]);setFloors(rs[2].data||[]);
  },[]);
  useEffect(()=>{load().catch(e=>setError(e.message));},[load]);
- async function run(action){setBusy(true);setError('');setMessage('');try{await action();await load();setMessage('Saved. Facility records can now be linked to projects.');}catch(e){setError(e.message);}finally{setBusy(false);}}
+ useEffect(()=>{if(tab!=='Reports')return;let active=true;setReportDeliveryConfigured(false);fetch('/.netlify/functions/compliance-report?action=delivery-status',{headers:{authorization:`Bearer ${session.access_token}`}}).then(r=>r.ok?r.json():null).then(r=>{if(active)setReportDeliveryConfigured(r?.configured===true);}).catch(()=>{if(active)setReportDeliveryConfigured(false);});return()=>{active=false;};},[tab,session.access_token]);
+ async function run(action){setBusy(true);setError('');setMessage('');try{await action();await load();setMessage('Saved. You can use this location in a project.');}catch(e){setError(e.message);}finally{setBusy(false);}}
  const myCompanies=(data.companies||[]).filter(c=>c.created_by===session.user.id || (data.members||[]).some(m=>m.company_id===c.id && m.user_id===session.user.id && m.accepted_at && ['owner','admin'].includes(m.role)));
  const buildingsAt=buildings.filter(b=>b.facility_id===facilityId);
  return <div className="expansion-main">
-  <div className="expansion-heading"><div><p className="eyebrow">Optional organization</p><h1>Facilities</h1><p className="muted">Save hospitals and sites once; reuse them across projects. You can still create a project without a facility.</p></div><Link className="secondary-button" to="/projects">Projects</Link></div>
+  <div className="expansion-heading"><div><p className="eyebrow">Optional organization</p><h1>Locations</h1><p className="muted">Save hospitals, buildings and job sites for reuse. Locations are optional when creating a project.</p></div><Link className="secondary-button" to="/projects">Projects</Link></div>
   <Notice error={error} message={message}/>
   <div className="two-col">
-   <Panel title="Add facility"><form className="form-stack" onSubmit={e=>{e.preventDefault();run(async()=>{check(await supabase.from('facilities').insert({name:name.trim(),company_id:companyId||null,address,timezone,created_by:session.user.id}));setName('');});}}>
-    <label>Facility name<input value={name} onChange={e=>setName(e.target.value)} placeholder="St. Catharines General Hospital" required maxLength={180}/></label>
-    <label>Company (optional)<select value={companyId} onChange={e=>setCompanyId(e.target.value)}><option value="">Personal facility</option>{myCompanies.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+   <Panel title="Add location"><form className="form-stack" onSubmit={e=>{e.preventDefault();run(async()=>{const saved=check(await supabase.from('facilities').insert({name:name.trim(),company_id:companyId||null,address,timezone,created_by:session.user.id}).select('id').single());setFacilityId(saved.id);setName('');});}}>
+    <label>Location name<input value={name} onChange={e=>setName(e.target.value)} placeholder="St. Catharines General Hospital" required maxLength={180}/></label>
+    <label>Organization (optional)<select value={companyId} onChange={e=>setCompanyId(e.target.value)}><option value="">Personal location</option>{myCompanies.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
     <label>Address<input value={address} onChange={e=>setAddress(e.target.value)} placeholder="City, province, street"/></label>
     <label>Time zone<input value={timezone} onChange={e=>setTimezone(e.target.value)} placeholder="America/Toronto" required/></label>
-    <Button type="submit" variant="primary" disabled={busy||!name.trim()}>Save facility</Button>
+    <Button type="submit" variant="primary" disabled={busy||!name.trim()}>Save location</Button>
    </form></Panel>
    <Panel title="Buildings and floors" sub="Only add these if you need them."><div className="form-stack">
-    <label>Facility<select value={facilityId} onChange={e=>{setFacilityId(e.target.value);setBuildingId('');}}><option value="">Select facility</option>{facilities.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
+    <label>Saved location<select value={facilityId} onChange={e=>{setFacilityId(e.target.value);setBuildingId('');}}><option value="">Select a location</option>{facilities.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
     <form className="inline-actions" onSubmit={e=>{e.preventDefault();run(async()=>{check(await supabase.from('facility_buildings').insert({facility_id:facilityId,name:buildingName.trim()}));setBuildingName('');});}}><input aria-label="New building name" placeholder="Building name" value={buildingName} onChange={e=>setBuildingName(e.target.value)}/><Button type="submit" disabled={!facilityId||!buildingName.trim()||busy}>Add building</Button></form>
     <label>Building<select value={buildingId} onChange={e=>setBuildingId(e.target.value)}><option value="">Select building</option>{buildingsAt.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
     <form className="inline-actions" onSubmit={e=>{e.preventDefault();run(async()=>{check(await supabase.from('facility_floors').insert({building_id:buildingId,name:floorName.trim()}));setFloorName('');});}}><input aria-label="New floor name" placeholder="Floor / wing name" value={floorName} onChange={e=>setFloorName(e.target.value)}/><Button type="submit" disabled={!buildingId||!floorName.trim()||busy}>Add floor</Button></form>
    </div></Panel>
   </div>
-  <Panel title="Saved facilities"><div className="expansion-table"><table><thead><tr><th>Facility</th><th>Location</th><th>Buildings / Floors</th><th>Projects</th></tr></thead><tbody>{facilities.map(f=><tr key={f.id}><td><strong>{f.name}</strong><small>{f.timezone}</small></td><td>{f.address||'—'}</td><td>{buildings.filter(b=>b.facility_id===f.id).length} buildings · {floors.filter(x=>buildings.some(b=>b.facility_id===f.id && b.id===x.building_id)).length} floors</td><td>{(data.projects||[]).filter(p=>p.facility_id===f.id).length}</td></tr>)}</tbody></table>{!facilities.length&&<p className="muted">No facilities yet. This is optional for basic monitoring.</p>}</div></Panel>
+  <Panel title="Saved locations"><div className="expansion-table"><table><thead><tr><th>Location</th><th>Address</th><th>Buildings / Floors</th><th>Projects</th></tr></thead><tbody>{facilities.map(f=><tr key={f.id}><td><strong>{f.name}</strong><small>{f.timezone}</small></td><td>{f.address||'—'}</td><td>{buildings.filter(b=>b.facility_id===f.id).length} buildings · {floors.filter(x=>buildings.some(b=>b.facility_id===f.id && b.id===x.building_id)).length} floors</td><td>{(data.projects||[]).filter(p=>p.facility_id===f.id).length}</td></tr>)}</tbody></table>{!facilities.length&&<p className="muted">No saved locations yet. You can monitor devices without creating one. <Link to="/demo">Explore five sample locations</Link>.</p>}</div></Panel>
  </div>;
 }
 
@@ -78,26 +78,27 @@ export function EasyCompliancePage({session,data}) {
  const unresolved=incidents.filter(i=>!['resolved','closed'].includes(i.status));
  const expiring=documents.filter(d=>d.status==='ready'&&d.expires_at&&Date.parse(d.expires_at)<=Date.now()+30*86400_000);
  return <div className="expansion-main">
-  <div className="expansion-heading"><div><p className="eyebrow">Documentation workflows</p><h1>Easy Compliance</h1><p className="muted">Optional monitoring requirements, inspections, incidents and reporting—built on your existing projects and devices.</p></div><Link className="secondary-button" to="/facilities">Facilities</Link></div>
+  <div className="expansion-heading"><div><p className="eyebrow">Documentation workflows</p><h1>Easy Compliance</h1><p className="muted">Optional monitoring requirements, inspections, incidents and reporting—built on your existing projects and devices.</p></div><Link className="secondary-button" to="/projects">Projects</Link></div>
   <Notice error={error}/>
   <div className="expansion-stats"><div><small>Enabled projects</small><strong>{enabled.length}</strong></div><div><small>Inspections overdue</small><strong>{overdue.length}</strong></div><div><small>Open incidents</small><strong>{unresolved.length}</strong></div><div><small>Documents due to expire</small><strong>{expiring.length}</strong></div><div><small>Total projects</small><strong>{projects.length}</strong></div></div>
   <Panel title="Projects" sub="Enable documentation only where needed. Basic monitoring still works without it.">
-   {projects.length?<div className="expansion-project-list">{projects.map(p=>{const config=settings.find(x=>x.project_id===p.id);return <div className="expansion-project-row" key={p.id}><div><strong>{p.project_name}</strong><small>{p.facility||'No facility'} · {p.status} · {config?.enabled?'Easy Compliance enabled':'Basic monitoring'}</small></div><Link className="secondary-button" to={`/projects/${p.id}/workspace`}>{config?.enabled?'Open workspace':'Set up'} →</Link></div>})}</div>:<p className="muted">Create a project to configure monitoring and documentation. <Link to="/projects">Projects</Link></p>}
+   {projects.length?<div className="expansion-project-list">{projects.map(p=>{const config=settings.find(x=>x.project_id===p.id);return <div className="expansion-project-row" key={p.id}><div><strong>{p.project_name}</strong><small>{p.facility||'Location not set'} · {p.status} · {config?.enabled?'Easy Compliance enabled':'Basic monitoring'}</small></div><Link className="secondary-button" to={`/projects/${p.id}?tab=${config?.enabled?'inspections':'setup'}`}>{config?.enabled?'Open inspections':'Set up'} →</Link></div>})}</div>:<p className="muted">Create a project to configure monitoring and documentation. <Link to="/projects">Projects</Link>, or <Link to="/demo">explore five example projects and their fictional compliance records</Link>.</p>}
   </Panel>
   <p className="muted expansion-footnote">Easy Compliance records configured requirements and supporting evidence. It does not certify compliance with ICRA, ILSM, CSA or other standards.</p>
  </div>;
 }
 
-export function ProjectWorkspacePage({session,data}) {
+export function ProjectWorkspacePage({session,data,activeTab=null,onTabChange=null}) {
  const {projectId}=useParams(),project=(data.projects||[]).find(p=>p.id===projectId);
- const [tab,setTab]=useState('Overview'),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
+ const [internalTab,setInternalTab]=useState('Overview'),tab=activeTab||internalTab,setTab=onTabChange||setInternalTab,[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
  const [phases,setPhases]=useState([]),[settings,setSettings]=useState(null),[facilities,setFacilities]=useState([]),[templates,setTemplates]=useState([]),[templateVersions,setTemplateVersions]=useState([]);
  const [inspections,setInspections]=useState([]),[inspectionSchedules,setInspectionSchedules]=useState([]),[incidents,setIncidents]=useState([]),[reportSchedules,setReportSchedules]=useState([]),[reportRuns,setReportRuns]=useState([]);
  const [phaseForm,setPhaseForm]=useState({name:'',start_at:'',end_at:''}),[profile,setProfile]=useState('healthcare_icra'),[approved,setApproved]=useState(false),[sampling,setSampling]=useState(60);
  const [templateName,setTemplateName]=useState('Daily containment inspection'),[questions,setQuestions]=useState(STARTER_QUESTIONS),[newQuestion,setNewQuestion]=useState(''),[questionType,setQuestionType]=useState('pass_fail'),[questionOptions,setQuestionOptions]=useState('Yes,No'),[templateRevisionId,setTemplateRevisionId]=useState(''),[inspectionDocuments,setInspectionDocuments]=useState([]),[amendments,setAmendments]=useState([]),[amendmentInspection,setAmendmentInspection]=useState(''),[amendmentReason,setAmendmentReason]=useState(''),[amendmentDetail,setAmendmentDetail]=useState(''),[inspectionDue,setInspectionDue]=useState(''),[inspectionCadence,setInspectionCadence]=useState('daily');
  const [inspectionTemplateId,setInspectionTemplateId]=useState(''),[editingInspection,setEditingInspection]=useState(null),[responses,setResponses]=useState({}),[signature,setSignature]=useState('');
  const [incidentForm,setIncidentForm]=useState({title:'',description:'',severity:'medium'}),[actionFor,setActionFor]=useState(null),[actionText,setActionText]=useState('');
- const [range,setRange]=useState(todayRange()),[reportPreview,setReportPreview]=useState(null),[scheduleForm,setScheduleForm]=useState({cadence:'daily',email:'',next_due_at:''});
+ const [scheduleForm,setScheduleForm]=useState({cadence:'daily',email:'',next_due_at:''});
+ const [reportDeliveryConfigured,setReportDeliveryConfigured]=useState(false);
  const [facilityId,setFacilityId]=useState(''),[buildingId,setBuildingId]=useState(''),[floorId,setFloorId]=useState(''),[buildingList,setBuildingList]=useState([]),[floorList,setFloorList]=useState([]);
  const [liveStats,setLiveStats]=useState(null),[autoExcursions,setAutoExcursions]=useState(false),[minExcursionReadings,setMinExcursionReadings]=useState(2);
  const load=useCallback(async()=>{
@@ -112,6 +113,7 @@ export function ProjectWorkspacePage({session,data}) {
   if(inspectionIds.length){const {data:am,error:ae}=await supabase.from('inspection_amendments').select('*').in('inspection_id',inspectionIds).order('created_at',{ascending:false}).limit(200);if(ae)throw ae;setAmendments(am||[]);}else setAmendments([]);
  },[projectId]);
  useEffect(()=>{load().catch(e=>setError(e.message));},[load]);
+ useEffect(()=>{if(tab!=='Reports')return;let active=true;setReportDeliveryConfigured(false);fetch('/.netlify/functions/compliance-report?action=delivery-status',{headers:{authorization:`Bearer ${session.access_token}`}}).then(r=>r.ok?r.json():null).then(r=>{if(active)setReportDeliveryConfigured(r?.configured===true);}).catch(()=>{if(active)setReportDeliveryConfigured(false);});return()=>{active=false;};},[tab,session.access_token]);
  useEffect(()=>{setFacilityId(project?.facility_id||'');setBuildingId(project?.facility_building_id||'');setFloorId(project?.facility_floor_id||'');},[project?.id,project?.facility_id,project?.facility_building_id,project?.facility_floor_id]);
  async function perform(action,success='Saved successfully.') {setBusy(true);setError('');setMessage('');try{await action();await load();await data.refresh?.();setMessage(success);}catch(e){setError(e.message);}finally{setBusy(false);}}
  const myDevices=useMemo(()=>{const ids=assignedIds(data,projectId);return (data.devices||[]).filter(d=>ids.has(d.id));},[data,projectId]);
@@ -122,12 +124,6 @@ export function ProjectWorkspacePage({session,data}) {
  if(!project)return <div className="panel"><h2>Project unavailable</h2><Link to="/projects">Back to projects</Link></div>;
  const activeTemplates=templates.filter(t=>t.active),availableBuildings=buildingList.filter(b=>b.facility_id===facilityId),availableFloors=floorList.filter(f=>f.building_id===buildingId);
  const selectedTemplate=activeTemplates.find(t=>t.id===inspectionTemplateId),selectedVersion=templateVersions.find(t=>t.template_id===inspectionTemplateId&&t.version===selectedTemplate?.current_version);
- const fmtRange=(value)=>new Date(value).toISOString();
- async function downloadReport(format){setBusy(true);setError('');try{
-  const payload={project_id:projectId,from:fmtRange(range.from),to:fmtRange(range.to)};
-  const response=await reportRequest(session,payload,format);
-  if(format==='preview'){setReportPreview(await response.json());}else{downloadBlob(await response.blob(),`abatement-${project.project_number||project.project_name}-${range.from.slice(0,10)}.${format}`);await load();}
- }catch(e){setError(e.message)}finally{setBusy(false)}}
  function startInspection(){if(!selectedVersion)return setError('Select a published inspection template.');setEditingInspection({template_version_id:selectedVersion.id,title:selectedTemplate.name,question_snapshot:selectedVersion.questions,project_id:projectId});setResponses({});setSignature('');}
  async function saveInspection(submit){if(!editingInspection)return;
   const problems=(editingInspection.question_snapshot||[]).filter(q=>{
@@ -146,9 +142,9 @@ export function ProjectWorkspacePage({session,data}) {
   },submit?'Inspection submitted and preserved.':'Inspection draft saved.');
  }
  return <div className="expansion-main">
-  <div className="expansion-heading"><div><p className="eyebrow">Project workspace</p><h1>{project.project_name}</h1><p className="muted">{project.project_number||'Project'} · {project.facility||'Facility not set'} · {project.status}</p></div><div className="quick-buttons"><Link className="secondary-button" to={`/projects/${projectId}`}>Standard project view</Link><Link className="secondary-button" to="/map">Map</Link></div></div>
+  <div className="expansion-heading"><div><p className="eyebrow">Project documentation</p><h2>{tab}</h2><p className="muted">{project.project_number||'Project'} · {project.facility||'Location not set'} · {project.status}</p></div></div>
   <Notice error={error} message={message}/>
-  {tabs(['Overview','Setup','Phases','Inspections','Incidents','Reports','Documents','Team','Branding','Closeout'],tab,setTab)}
+  {!activeTab && tabs(['Overview','Setup','Phases','Inspections','Incidents','Reports','Documents','Team','Branding','Closeout'],tab,setTab)}
   {tab==='Overview'&&<>
    <div className="expansion-stats"><div><small>Equipment assigned</small><strong>{myDevices.length}</strong></div><div><small>Active alarms</small><strong>{myAlarms.length}</strong></div><div><small>Overdue inspections</small><strong>{overdue.length}</strong></div><div><small>Open incidents</small><strong>{openIncidents.length}</strong></div></div>
    <div className="two-col">
@@ -169,21 +165,21 @@ export function ProjectWorkspacePage({session,data}) {
     <label>Profile<select value={profile} onChange={e=>{setProfile(e.target.value);setApproved(false);}}>{CATEGORIES.map(([v,label])=><option value={v} key={v}>{label}</option>)}</select></label>
     <label>Expected sampling interval, seconds<input type="number" min="10" max="86400" step="1" value={sampling} onChange={e=>setSampling(Number(e.target.value))}/></label>
     <label className="expansion-check"><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I have reviewed which monitoring and inspection requirements this project needs.</label>
-    <p className="muted">Any actual thresholds must be entered in the project's existing Monitoring Requirements section. No universal ICRA limits are applied automatically.</p>
+    <p className="muted">Set approved monitoring limits under Overview → Monitoring requirements. This page does not choose regulatory thresholds for you. No universal ICRA limits are applied automatically.</p>
     <label className="expansion-check"><input type="checkbox" checked={autoExcursions} onChange={e=>setAutoExcursions(e.target.checked)}/> Automatically open incidents for sustained out-of-range readings</label>
     {autoExcursions&&<label>Consecutive out-of-range readings before an incident<input type="number" min="1" max="60" value={minExcursionReadings} onChange={e=>setMinExcursionReadings(Number(e.target.value))}/></label>}
     <p className="muted">Hardware HIGH/LOW/OK alarms remain separate. Returning within limits updates the observed condition but does not close an incident.</p>
     <Button variant="primary" disabled={busy||!approved} onClick={()=>perform(async()=>{check(await supabase.from('project_compliance_settings').upsert({project_id:projectId,enabled:true,expected_interval_seconds:sampling,auto_incident_on_excursion:autoExcursions,min_excursion_readings:minExcursionReadings,profile_snapshots:[{category:profile,selected_at:new Date().toISOString(),selected_by:session.user.id,approval:'customer_reviewed'}],updated_by:session.user.id,approved_by:session.user.id,approved_at:new Date().toISOString()}, {onConflict:'project_id'}));},'Easy Compliance activated for this project.')}>Enable for this project</Button>
     {settings?.enabled&&<Button disabled={busy} onClick={()=>perform(async()=>{check(await supabase.from('project_compliance_settings').update({enabled:false,updated_by:session.user.id}).eq('project_id',projectId))})}>Turn off Easy Compliance</Button>}
    </Panel>
-   <Panel title="2. Associate facility" sub="Optional. Existing project location text is preserved.">
-    <label>Facility<select value={facilityId} onChange={e=>{setFacilityId(e.target.value);setBuildingId('');setFloorId('')}}><option value="">No facility selected</option>{facilities.filter(f=>project.company_id?f.company_id===project.company_id:!f.company_id&&f.created_by===project.owner_id).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
+   <Panel title="2. Project location" sub="Optional. Reuse a saved location or keep the job-only name.">
+    <label>Saved location<select value={facilityId} onChange={e=>{setFacilityId(e.target.value);setBuildingId('');setFloorId('')}}><option value="">No saved location</option>{facilities.filter(f=>project.company_id?f.company_id===project.company_id:!f.company_id&&f.created_by===project.owner_id).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
     <label>Building<select value={buildingId} onChange={e=>{setBuildingId(e.target.value);setFloorId('')}}><option value="">None</option>{availableBuildings.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
     <label>Floor<select value={floorId} onChange={e=>setFloorId(e.target.value)}><option value="">None</option>{availableFloors.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
-    <Button disabled={busy} onClick={()=>perform(async()=>{check(await supabase.from('projects').update({facility_id:facilityId||null,facility_building_id:buildingId||null,facility_floor_id:floorId||null,facility_timezone:facilities.find(f=>f.id===facilityId)?.timezone||project.facility_timezone||'America/Toronto'}).eq('id',projectId));})}>Save location</Button>
-    <p><Link to="/facilities">Manage facilities and buildings</Link></p>
+    <Button disabled={busy} onClick={()=>perform(async()=>{check(await supabase.from('projects').update({facility_id:facilityId||null,facility:facilities.find(f=>f.id===facilityId)?.name||project.facility||null,facility_building_id:buildingId||null,building:buildingList.find(b=>b.id===buildingId)?.name||project.building||null,facility_floor_id:floorId||null,floor:floorList.find(f=>f.id===floorId)?.name||project.floor||null,facility_timezone:facilities.find(f=>f.id===facilityId)?.timezone||project.facility_timezone||'America/Toronto'}).eq('id',projectId));})}>Save location</Button>
+    <p><Link to="/facilities">Manage saved locations and buildings</Link></p>
    </Panel>
-   <Panel title="3. Monitoring requirements"><p>The live monitoring thresholds and their effective dates are maintained in the existing project page.</p><Link className="secondary-button" to={`/projects/${projectId}`}>Edit monitoring requirements</Link></Panel>
+   <Panel title="3. Monitoring requirements"><p>Set actual monitoring limits and effective dates in this project’s Overview section.</p><Link className="secondary-button" to={`/projects/${projectId}?tab=overview`}>Edit monitoring requirements</Link></Panel>
    <Panel title="4. Reporting and inspections"><p>Next, configure inspection templates and generate a reporting period. Optional schedules are available in Reports.</p><div className="quick-buttons"><Button onClick={()=>setTab('Inspections')}>Inspections</Button><Button onClick={()=>setTab('Reports')}>Reports</Button></div></Panel>
   </div>}
   {tab==='Phases'&&<>
@@ -229,20 +225,16 @@ export function ProjectWorkspacePage({session,data}) {
     {!incidents.length&&<p className="muted">No incidents recorded.</p>}{incidents.map(i=><div key={i.id} className="expansion-incident"><strong>{i.title}</strong><small>{i.severity} · {shortDate(i.detected_at)}{i.condition_cleared_at?' · Environmental condition cleared '+shortDate(i.condition_cleared_at):''}</small><p>{i.description}</p><div className="inline-actions"><select aria-label={`Status of ${i.title}`} value={i.status} onChange={e=>perform(async()=>{const status=e.target.value;check(await supabase.from('project_incidents').update({status,resolved_at:status==='resolved'||status==='closed'?new Date().toISOString():null}).eq('id',i.id));})}>{['open','acknowledged','in_progress','resolved','closed'].map(s=><option value={s} key={s}>{s.replace('_',' ')}</option>)}</select><Button onClick={()=>{setActionFor(i.id);setActionText('');}}>Add corrective action</Button></div>{actionFor===i.id&&<div className="form-stack"><label>Action taken<textarea value={actionText} onChange={e=>setActionText(e.target.value)}/></label><Button disabled={!actionText.trim()||busy} variant="primary" onClick={()=>perform(async()=>{check(await supabase.from('project_corrective_actions').insert({project_id:projectId,incident_id:i.id,cause:i.category||'Incident',action_taken:actionText,created_by:session.user.id}));setActionFor(null);},'Corrective action recorded.')}>Save action</Button></div>}</div>)}
    </Panel></div>}
   {tab==='Reports'&&<>
-   <Panel title="Generate report" sub="Real readings and project assignment history; no simulated measurements. PDF/CSV downloads are server-generated.">
-    <div className="form-grid"><label>From<input type="datetime-local" value={range.from} onChange={e=>setRange({...range,from:e.target.value})}/></label><label>To<input type="datetime-local" value={range.to} onChange={e=>setRange({...range,to:e.target.value})}/></label></div>
-    <div className="quick-buttons" style={{marginTop:16}}><Button disabled={busy} onClick={()=>downloadReport('preview')}>Preview data</Button><Button variant="primary" disabled={busy} onClick={()=>downloadReport('pdf')}>Download PDF</Button><Button disabled={busy} onClick={()=>downloadReport('csv')}>Download CSV</Button></div>
-    {reportPreview&&<div className="expansion-preview"><strong>Actual monitoring summary</strong><p>{reportPreview.monitoring.readings} readings · {reportPreview.monitoring.assigned_equipment} assigned equipment periods · {reportPreview.incidents.length} incidents · {reportPreview.inspections.length} inspections</p>{reportPreview.monitoring.devices.map(d=><div className="expansion-project-row" key={d.assignment_id}><strong>{d.device_name}</strong><span>{d.no_data?'Missing data':`${d.record_count} readings`}</span></div>)}<small>These are observations against configured limits, not a regulatory certification.</small></div>}
-   </Panel>
+   <ReportWorkbench session={session} project={project} onGenerated={load}/>
    <div className="two-col">
     <Panel title="Scheduled PDF email" sub="Opt in. Requires server scheduler and verified email credentials; never depends on a browser tab.">
      <div className="form-stack"><label>Frequency<select value={scheduleForm.cadence} onChange={e=>setScheduleForm({...scheduleForm,cadence:e.target.value})}>{['daily','weekly','monthly'].map(c=><option key={c}>{c}</option>)}</select></label>
       <label>Next delivery (facility local time)<input type="datetime-local" value={scheduleForm.next_due_at} onChange={e=>setScheduleForm({...scheduleForm,next_due_at:e.target.value})}/></label>
       <label>Recipient email<input type="email" value={scheduleForm.email} onChange={e=>setScheduleForm({...scheduleForm,email:e.target.value})} placeholder="infectionprevention@example.org"/></label>
       <Button disabled={busy||!scheduleForm.next_due_at||!scheduleForm.email} variant="primary" onClick={()=>perform(async()=>{check(await supabase.rpc('create_project_report_schedule',{p_project_id:projectId,p_cadence:scheduleForm.cadence,p_recipient:scheduleForm.email,p_local_due:scheduleForm.next_due_at}));},'Schedule saved as inactive. Enable after delivery credentials and scheduler have been verified.')}>Save draft schedule</Button>
-      <p className="muted">Drafts are inactive by design until backend email delivery is tested.</p>
+      <p className="muted">{reportDeliveryConfigured?'Email settings are configured on the server, but a successful staging delivery is still required before relying on schedules.':'Email scheduling is not configured on the server. Drafts can be saved, but activation is disabled until verified.'}</p>
      </div>
-     {reportSchedules.map(s=><div key={s.id} className="expansion-project-row"><div><strong>{s.title}</strong><small>{s.active?'Active':'Inactive'} · next {shortDate(s.next_due_at)}</small></div><Button disabled={busy} onClick={()=>perform(async()=>{check(await supabase.from('monitoring_report_schedules').update({active:!s.active}).eq('id',s.id));})}>{s.active?'Pause':'Enable'}</Button></div>)}
+     {reportSchedules.map(s=><div key={s.id} className="expansion-project-row"><div><strong>{s.title}</strong><small>{s.active?'Active':'Inactive'} · next {shortDate(s.next_due_at)}</small></div><Button disabled={busy||(!s.active&&!reportDeliveryConfigured)} onClick={()=>perform(async()=>{check(await supabase.from('monitoring_report_schedules').update({active:!s.active}).eq('id',s.id));})}>{s.active?'Pause':'Enable (after verification)'}</Button></div>)}
     </Panel>
     <Panel title="Generated report history" sub="Reports use a locked data snapshot at generation time.">
      {!reportRuns.length&&<p className="muted">No reports generated yet.</p>}{reportRuns.map(r=><div className="expansion-project-row" key={r.id}><div><strong>{r.status}</strong><small>{shortDate(r.created_at)} · {shortDate(r.period_start)} – {shortDate(r.period_end)}</small></div>{r.artifact_path&&<Button onClick={async()=>{try{const response=await reportRequest(session,{project_id:projectId,action:'download',run_id:r.id});const json=await response.json();window.open(json.url,'_blank','noopener,noreferrer');}catch(e){setError(e.message)}}}>Open PDF</Button>}</div>)}

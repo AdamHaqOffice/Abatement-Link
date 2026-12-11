@@ -1,5 +1,7 @@
+import { authorizedProjectPreferences } from './_p2/projectSubscriptions.mjs';
 import { createClient } from '@supabase/supabase-js';
 import webpush from 'web-push';
+import { sourceEventKey } from './_devices/idempotency.mjs';
 import { extractDeviceToken, hashDeviceToken, sanitizeFirmwarePayload, constantTimeMatch, deviceTokenIsPresent } from './_devices/auth.js';
 
 const metricAliases = [
@@ -30,13 +32,26 @@ function lastNumber(value) {
 }
 
 function parseDeviceTimestamp(ts) {
-  if (!ts) return new Date();
+  if (!ts) return { time: new Date(), quality: 'server_received_fallback' };
   const text = String(ts).replace(/\s+/g, ' ').trim();
-  const match = text.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})[,\s]+(\d{1,2})\s*:\s*(\d{1,2})\s*:\s*(\d{1,2})/);
-  if (!match) return new Date();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text) && /(?:Z|[+-]\d{2}:\d{2})$/i.test(text)) {
+    const iso = new Date(text);
+    if (Number.isFinite(iso.getTime())) return { time: iso, quality: 'explicit_timezone' };
+  }
+  const match = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})[,\s]+(\d{1,2})\s*:\s*(\d{1,2})\s*:\s*(\d{1,2})$/);
+  if (!match) return { time: new Date(), quality: 'server_received_fallback' };
   const [, mm, dd, yy, hh, min, ss] = match;
   const year = Number(yy) < 100 ? 2000 + Number(yy) : Number(yy);
-  return new Date(year, Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss));
+  // Until firmware timezone is confirmed, do NOT use the Node host timezone
+  // (which changes between developer machines and Netlify). Explicitly mark
+  // this as a UTC assumption requiring physical firmware verification.
+  const time = new Date(Date.UTC(year, Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)));
+  const matches = time.getUTCFullYear() === year && time.getUTCMonth() === Number(mm) - 1 &&
+    time.getUTCDate() === Number(dd) && time.getUTCHours() === Number(hh) &&
+    time.getUTCMinutes() === Number(min) && time.getUTCSeconds() === Number(ss);
+  return matches
+    ? { time, quality: 'unspecified_timezone_assumed_utc' }
+    : { time: new Date(), quality: 'server_received_fallback' };
 }
 
 function metricFromEvent(eventText) {
@@ -69,7 +84,8 @@ function alarmState(value, upperLimit, lowerLimit, eventText) {
 function parsePayload(payload) {
   const serial = String(payload.unique_id || payload.serial || payload.serial_number || '').trim();
   const jobNo = String(payload.JobNo || payload.job_no || payload.jobNumber || '').trim();
-  const deviceTs = parseDeviceTimestamp(payload.TS || payload.timestamp).toISOString();
+  const timestamp = parseDeviceTimestamp(payload.TS || payload.timestamp);
+  const deviceTs = timestamp.time.toISOString();
   const count = Math.max(1, Math.min(100, Number(payload.Count || 1) || 1));
   const readings = [];
 
@@ -84,6 +100,7 @@ function parsePayload(payload) {
     readings.push({
       job_no: jobNo,
       device_ts: deviceTs,
+      timestamp_quality: timestamp.quality,
       metric,
       value,
       upper_limit: upperLimit,
@@ -192,6 +209,10 @@ export const handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return json(204, {});
   if (event.httpMethod !== 'POST') return json(405, { error: 'Use POST.' });
 
+  if (String(event.headers?.['x-abatement-simulator'] || event.headers?.['X-Abatement-Simulator'] || '') === 'true' &&
+      process.env.ALLOW_SIMULATOR_PRODUCTION_WRITES !== 'true') {
+    return json(403, { error: 'Simulated uploads are blocked from production history. Enable only in an isolated staging environment.' });
+  }
   if (Buffer.byteLength(event.body || '', 'utf8') > 262144) return json(413, { error: 'Payload too large.' });
   let payload;
   try { payload = sanitizeFirmwarePayload(JSON.parse(event.body || '{}')); }
@@ -223,6 +244,7 @@ export const handler = async (event) => {
       .select('*').eq('id', key.device_id).maybeSingle();
     if (boundError) return json(503, { error: 'Device lookup unavailable.' });
     if (!boundDevice || boundDevice.serial_number !== parsed.serial) return json(403, { error: 'This key is not assigned to this device serial.' });
+    if (boundDevice.retired_at) return json(403, { error: 'This registration has been retired.' });
     if (!boundDevice.verified_at || (boundDevice.pending_takeover && !boundDevice.takeover_finalized_at)) {
       return json(403, { error: 'This device registration needs verification.' });
     }
@@ -244,7 +266,7 @@ export const handler = async (event) => {
     if (!matchingDevices?.length) return json(404, { error: 'Unregistered device serial.' });
     // Legacy compatibility MUST NOT verify new registrations or select a
     // pending takeover by serial. Physical login is the only new proof flow.
-    const verified = matchingDevices.filter((item) => item.verified_at && !item.pending_takeover);
+    const verified = matchingDevices.filter((item) => item.verified_at && !item.pending_takeover && !item.retired_at);
     if (verified.length !== 1) return json(409, { error: 'Legacy ingest requires exactly one already-verified device registration.' });
     device = verified[0];
   }
@@ -297,8 +319,14 @@ export const handler = async (event) => {
   }).eq('id', device.id);
   if (updateError) return json(500, { error: updateError.message });
 
-  const rows = parsed.readings.map((reading) => ({ ...reading, device_id: device.id, serial_number: parsed.serial, received_at: now }));
-  const { data: inserted, error: insertError } = await db.from('device_readings').insert(rows).select('*');
+  // A firmware retry must not create a second measurement or duplicate alarm.
+  // Include event index, because one payload may contain multiple identical points.
+  const rows = parsed.readings.map((reading, index) => ({
+    ...reading, device_id: device.id, serial_number: parsed.serial, received_at: now,
+    source_event_key: sourceEventKey({ serial: parsed.serial, jobNo: parsed.jobNo, timestamp: payload.TS || payload.timestamp || now, index, reading }),
+  }));
+  const { data: inserted, error: insertError } = await db.from('device_readings')
+    .upsert(rows, { onConflict: 'device_id,source_event_key', ignoreDuplicates: true }).select('*');
   if (insertError) return json(500, { error: insertError.message });
 
   for (const reading of inserted) {
@@ -421,7 +449,54 @@ function nextDueForLevel(levels, alarm, nextLevel, repeatMinutes = 30) {
   return addMinutes(alarm.started_at || new Date(), Number(level.delay_minutes || 0));
 }
 
-async function usersForEscalationLevel(db, deviceId, device, companyIds, level) {
+// Resolve project subscriptions only for users who STILL have access to an
+// actively assigned device in an active project. A project grant authorizes
+// this alarm notification, not general access to the device's reading history.
+async function projectNotificationPreferences(db, deviceId) {
+  const { data: assignments, error: aerr } = await db.from('project_asset_assignments')
+    .select('project_id').eq('device_id', deviceId).is('removed_at', null);
+  if (aerr) throw aerr;
+  const ids = [...new Set((assignments || []).map(a => a.project_id).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const [{ data: projects, error: perr }, { data: subscriptions, error: serr }] = await Promise.all([
+    db.from('projects').select('id,owner_id,company_id,status').in('id', ids),
+    db.from('project_notification_subscriptions').select('*').in('project_id', ids),
+  ]);
+  if (perr || serr) throw perr || serr;
+  const activeProjects = (projects || []).filter(p => !['archived','completed'].includes(p.status));
+  const activeIds = new Set(activeProjects.map(p => p.id));
+  const activeSubs = (subscriptions || []).filter(sub => activeIds.has(sub.project_id));
+  if (!activeSubs.length) return new Map();
+  const companyIds = [...new Set(activeProjects.map(p => p.company_id).filter(Boolean))];
+  const [{ data: grants, error: gerr }, memberResult] = await Promise.all([
+    db.from('project_access_grants').select('project_id,user_id,active').in('project_id', [...activeIds]).eq('active', true),
+    companyIds.length ? db.from('company_members').select('company_id,user_id,accepted_at').in('company_id', companyIds).not('accepted_at','is',null) : Promise.resolve({data:[],error:null}),
+  ]);
+  if (gerr || memberResult.error) throw gerr || memberResult.error;
+  // Company members, project owners and current explicit grants only;
+  // reduce and deduplicate one user who follows overlapping projects.
+  return authorizedProjectPreferences({
+    projects: activeProjects,
+    subscriptions: activeSubs,
+    grants: (grants || []).map(g => ({...g,active:true})),
+    members: memberResult.data || [],
+  });
+}
+
+async function eligibleNotificationUsers(db, device, companyIds, projectPrefs = new Map()) {
+  const eligible = new Set();
+  if (device?.owner_id) eligible.add(device.owner_id);
+  if (companyIds.length) {
+    const { data: members, error } = await db.from('company_members').select('user_id')
+      .in('company_id', companyIds).not('accepted_at', 'is', null);
+    if (error) throw error;
+    for (const member of members || []) if (member.user_id) eligible.add(member.user_id);
+  }
+  for (const id of projectPrefs.keys()) eligible.add(id);
+  return eligible;
+}
+
+async function usersForEscalationLevel(db, deviceId, device, companyIds, level, projectPrefs = new Map()) {
   const userIds = new Set();
   if (device?.owner_id && level <= 1) userIds.add(device.owner_id);
 
@@ -439,12 +514,15 @@ async function usersForEscalationLevel(db, deviceId, device, companyIds, level) 
     }
   }
 
-  // Include users who explicitly configured notification rules for this device.
+  // Rules do not confer device permissions. Check current active membership
+  // before adding subscribers; stale rules must not notify revoked users.
   const { data: rules } = await db.from('notification_rules').select('user_id').eq('device_id', deviceId);
+  const eligible = await eligibleNotificationUsers(db, device, companyIds, projectPrefs);
+  if (level <= 1) for (const id of projectPrefs.keys()) userIds.add(id);
   for (const rule of rules || []) {
-    if (rule.user_id && level <= 2) userIds.add(rule.user_id);
+    if (level <= 2 && eligible.has(rule.user_id)) userIds.add(rule.user_id);
   }
-  return [...userIds];
+  return [...userIds].filter((id) => eligible.has(id));
 }
 
 async function insertNotificationLogs(db, logs) {
@@ -515,9 +593,11 @@ async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 
   const previousUsers = [...new Set(previous.map((entry) => entry.user_id).filter(Boolean))];
   const previousEmails = [...new Set(previous.filter((entry) => entry.channel === 'email')
     .flatMap((entry) => Array.isArray(entry.recipients) ? entry.recipients : []))];
+  const projectPrefs = await projectNotificationPreferences(db, deviceId);
+  const eligible = await eligibleNotificationUsers(db, device, bundle.companyIds, projectPrefs);
   const userIds = state === 'ok'
-    ? previousUsers
-    : await usersForEscalationLevel(db, deviceId, device, bundle.companyIds, levelNumber);
+    ? previousUsers.filter((id) => eligible.has(id))
+    : await usersForEscalationLevel(db, deviceId, device, bundle.companyIds, levelNumber, projectPrefs);
 
   const { data: rules } = await db.from('notification_rules').select('*').eq('device_id', deviceId);
   const rulesByUser = new Map((rules || []).map((rule) => [rule.user_id, rule]));
@@ -525,11 +605,12 @@ async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 
 
   for (const userId of userIds) {
     const savedRule = rulesByUser.get(userId);
+    const projectRule = projectPrefs.get(userId);
     const rule = savedRule || {
       user_id: userId,
-      push_high: true,
-      push_low: true,
-      push_ok: true,
+      push_high: device?.owner_id === userId,
+      push_low: device?.owner_id === userId,
+      push_ok: device?.owner_id === userId,
       email_high: false,
       email_low: false,
       email_ok: false,
@@ -540,22 +621,21 @@ async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 
     };
     const extraEmails = Array.isArray(rule.extra_emails) ? rule.extra_emails : [];
     const useEscalationChannels = levelNumber > 1 && state !== 'ok';
-    const pushOn = useEscalationChannels ? channels.push !== false : rule[`push_${stateKey}`];
+    const pushOn = useEscalationChannels ? channels.push !== false : (rule[`push_${stateKey}`] || projectRule?.[`push_${stateKey}`]);
     const emailOn = state === 'ok'
-      ? (previous.some((log) => log.user_id === userId && log.channel === 'email') || rule.email_ok)
-      : (useEscalationChannels ? channels.email === true : rule[`email_${stateKey}`]);
+      ? (previous.some((log) => log.user_id === userId && log.channel === 'email') || rule.email_ok || projectRule?.email_ok)
+      : (useEscalationChannels ? channels.email === true : (rule[`email_${stateKey}`] || projectRule?.[`email_${stateKey}`]));
     const smsOn = useEscalationChannels ? channels.sms === true : rule[`sms_${stateKey}`];
 
     if (pushOn) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'push', alarm_state: state, recipients: [], status: savedRule ? 'queued' : 'default-on', escalation_level: levelNumber, escalation_event_type: escalationEventType });
     if (emailOn) {
       const recipients = [...extraEmails];
+      // Users who explicitly enable email must actually receive it themselves.
+      const { data: profile } = await db.from('profiles').select('email').eq('id', userId).maybeSingle();
+      if (profile?.email) recipients.push(profile.email);
       if (state === 'ok') {
         recipients.push(...previous.filter((log) => log.user_id === userId && log.channel === 'email')
           .flatMap((log) => Array.isArray(log.recipients) ? log.recipients : []));
-      }
-      if (useEscalationChannels) {
-        const { data: profile } = await db.from('profiles').select('email').eq('id', userId).maybeSingle();
-        if (profile?.email) recipients.push(profile.email);
       }
       if (recipients.length) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: userId, channel: 'email', alarm_state: state, recipients: [...new Set(recipients)], status: 'queued-email', escalation_level: levelNumber, escalation_event_type: escalationEventType });
     }
@@ -563,10 +643,30 @@ async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 
   }
 
   if (state === 'ok' && previousEmails.length) {
-    // Recipients without an Abatement Link account still get their resolution.
+    // Revoking membership/contact access takes effect immediately, even on a
+    // return-to-OK event. Don't reuse old recipients as an authorization list.
+    const currentlyAllowedEmails = new Set();
+    const authorizedRules = (rules || []).filter((r) => eligible.has(r.user_id));
+    for (const rule of authorizedRules) {
+      for (const address of Array.isArray(rule.extra_emails) ? rule.extra_emails : []) {
+        currentlyAllowedEmails.add(String(address).trim().toLowerCase());
+      }
+    }
+    for (const contact of bundle.contacts || []) {
+      if (contact.user_id && !eligible.has(contact.user_id)) continue;
+      if (contact.email) currentlyAllowedEmails.add(String(contact.email).trim().toLowerCase());
+    }
+    const eligibleIds = [...eligible];
+    if (eligibleIds.length) {
+      const { data: profiles } = await db.from('profiles').select('email').in('id', eligibleIds);
+      for (const profile of profiles || []) if (profile.email) currentlyAllowedEmails.add(profile.email.trim().toLowerCase());
+    }
+    const retainedEmails = previousEmails.filter((address) => currentlyAllowedEmails.has(String(address).trim().toLowerCase()));
+    // Recipients without an Abatement Link account still get their resolution
+    // only when they remain explicitly configured as active contacts.
     const alreadyAddressed = new Set(logs.filter((log) => log.channel === 'email')
       .flatMap((log) => log.recipients).map((email) => String(email).toLowerCase()));
-    const unmatched = previousEmails.filter((email) => !alreadyAddressed.has(String(email).toLowerCase()));
+    const unmatched = retainedEmails.filter((email) => !alreadyAddressed.has(String(email).toLowerCase()));
     if (unmatched.length) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: null,
       channel: 'email', alarm_state: state, recipients: unmatched, status: 'queued-email',
       escalation_level: levelNumber, escalation_event_type: 'resolved' });
@@ -574,6 +674,9 @@ async function queueNotifications(db, deviceId, alarm, state, escalationLevel = 
   const contactRows = state === 'ok' ? []
     : (bundle.contacts || []).filter((contact) => Number(contact.level_number) === Number(levelNumber));
   for (const contact of contactRows) {
+    // A linked app user must retain access; removing team access revokes push
+    // eligibility even when the old escalation contact was not deleted.
+    if (contact.user_id && !eligible.has(contact.user_id)) continue;
     const contactChannels = contact.channels || {};
     if (contact.user_id && contactChannels.push) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: contact.user_id, channel: 'push', alarm_state: state, recipients: [], status: 'queued', escalation_level: levelNumber, escalation_event_type: escalationEventType });
     if (contact.email && contactChannels.email !== false) logs.push({ device_id: deviceId, alarm_id: alarm.id, user_id: contact.user_id || null, channel: 'email', alarm_state: state, recipients: [contact.email], status: 'queued-email', escalation_level: levelNumber, escalation_event_type: escalationEventType });

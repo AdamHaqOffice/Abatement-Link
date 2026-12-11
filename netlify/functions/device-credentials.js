@@ -23,7 +23,7 @@ export const handler = async (event) => {
   // Issuing a device key is deliberately an owner-only operation. Sharing a device
   // or having access to its monitoring data never authorizes key issuance.
   const { data: device, error: deviceError } = await db.from('devices')
-    .select('id, owner_id, serial_number, verified_at, pending_takeover, takeover_finalized_at')
+    .select('id, owner_id, serial_number, verified_at, pending_takeover, takeover_finalized_at, retired_at')
     .eq('id', deviceId).maybeSingle();
   if (deviceError) return respond(503, { error: 'Could not load device.' });
   if (!device || device.owner_id !== user.id) return respond(403, { error: 'Only the device owner can manage its ingest keys.' });
@@ -35,11 +35,12 @@ export const handler = async (event) => {
   if (action === 'list') return respond(200, { keys });
 
   if (action === 'create') {
+    if (device.retired_at) return respond(409, { error: 'Retired devices cannot issue new ingest keys.' });
     if (!device.verified_at || (device.pending_takeover && !device.takeover_finalized_at)) {
       return respond(409, { error: 'Finish verifying ownership of this physical device before creating an ingest key.' });
     }
     const { data: conflicting, error: conflictError } = await db.from('devices')
-      .select('id').eq('serial_number', device.serial_number).neq('id', device.id).eq('pending_takeover', false).not('verified_at', 'is', null).limit(1);
+      .select('id').eq('serial_number', device.serial_number).neq('id', device.id).is('retired_at', null).eq('pending_takeover', false).not('verified_at', 'is', null).limit(1);
     if (conflictError) return respond(503, { error: 'Could not confirm serial ownership.' });
     if (conflicting?.length) return respond(409, { error: 'Another verified registration exists for this serial. Finalize the device takeover first.' });
     const active = (keys || []).filter((key) => !key.revoked_at && new Date(key.expires_at).getTime() > Date.now());

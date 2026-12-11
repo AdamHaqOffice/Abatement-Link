@@ -34,7 +34,7 @@ test('alarm escalation is independently scheduled, atomically claimed and emails
 });
 test('package avoids auto-upgrading to untested future major versions',()=>{
  const pkg=JSON.parse(read('package.json'));
- assert.equal(pkg.version,'2.36.1');
+ assert.equal(pkg.version,'2.37.0');
  assert.ok(Object.values(pkg.dependencies).every(x=>x!=='latest'&&x!=='*'));
  assert.ok(pkg.scripts.preflight);
 });

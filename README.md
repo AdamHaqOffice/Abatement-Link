@@ -1,3 +1,30 @@
+## v2.37 P1 + P2 + P3 — single deployment candidate (LOCAL ONLY)
+
+This is the complete cumulative version of the P1 safety work, P2 workflow redesign, P2 usability polish, and P3 demo/integration/reporting work. **It has not been published or migrated.**
+
+- **Devices:** compact list, grid, map, project filtering; history protection and verified device connection states.
+- **Projects & Locations:** one Project Hub, clearer saved locations and management permissions.
+- **Notifications:** follow a device or project, explicit delivery channels, advanced L1–L5 escalation.
+- **Sample workspace:** `/demo` shows 5 fictional projects and 5 locations without database writes; no fake compliance records.
+- **Integrations:** `/integrations?view=test-bench` for authorized previews, protected simulated loopback POST and external test-delivery logs.
+- **Reports:** `/reports` and Project Hub Reports use one server-backed workbench with date presets, coverage/gap warnings and PDF/CSV.
+
+**Staging and single-deploy checklist:** `docs/RELEASE-V2-37-P1-P2-P3-LOCAL.md`.
+**Database order:** first `database/abatement-link-v2-37-p1-safety.sql`, then `database/abatement-link-v2-37-p2-subscriptions.sql` after backup and staging review. P3 adds no SQL.
+
+# Abatement Link v2.37 — P1 + P2 usability-polished local candidate
+
+**LOCAL ONLY — NOT PUSHED, MERGED, DEPLOYED OR MIGRATED.** This complete source snapshot combines the previously completed P1 and P2 changes with a further customer-journey and consistency pass. The user will authorize any eventual single deployment separately.
+
+- Review changed flows and limitations: [`docs/V2-37-CUSTOMER-FLOW-POLISH-REVIEW.md`](docs/V2-37-CUSTOMER-FLOW-POLISH-REVIEW.md).
+- P1 SQL: `database/abatement-link-v2-37-p1-safety.sql` (not applied).
+- P2 SQL: `database/abatement-link-v2-37-p2-subscriptions.sql` (not applied).
+- Local verification: 97 tests passing, 3 skipped; 8 JSX files parsed; no real Vite production build or Supabase staging tests yet.
+
+---
+
+## Earlier release notes (historical)
+
 > **v2.36 LOCAL CUMULATIVE RELEASE CANDIDATE — NOT DEPLOYED.** Based on the original complete v2.35 source, preserving the project/compliance/ERP and alarm implementations. Adds an owner-only firmware-readiness panel, a safe offline firmware-capture metadata sanitizer, experimental firmware compatibility docs, and expanded validation tests. Simulator or last-seen data is **not** accepted as physical-firmware proof. See [v2.36 notes](docs/RELEASE-NOTES-V2-36.md) and [v2.36 deployment guide](docs/DEPLOY-CHECKLIST-V2-36.md).
 
 > **v2.35 LOCAL RELEASE CANDIDATE — NOT DEPLOYED.** This cumulative source adds tenant-isolated maps, independently scheduled alarm escalation with SendGrid email delivery, safer inspection approvals and efficient report pagination. It is not production-verified. Start with [v2.35 release notes](docs/RELEASE-NOTES-V2-35.md) and [one-deploy plan](docs/DEPLOY-CHECKLIST-V2-35.md).
@@ -398,3 +425,7 @@ database/abatement-link-v2-28-alarm-escalation-patch.sql
 
 ## v2.31 — Physical device login & verification (new)
 A registered PPM4/RPM remains **Not Verified** until a user enters their Abatement Link email/password on the physical monitor. The monitor sends `{email,password,only_token:true,unique_id}` to `POST /api/v1/devices/login`; Abatement Link verifies authorization, then returns a unique revocable device token for regular ingest. No user login session/JWT is given to firmware. See [docs/DEVICE-LOGIN-V2-31.md](docs/DEVICE-LOGIN-V2-31.md). Apply `database/abatement-link-v2-31-physical-login.sql` after v2.30. Set `DEVICE_LOGIN_RATE_KEY` in Netlify (`openssl rand -hex 32`). The vendor's response format is still unconfirmed; firmware changes are required. Ingest cannot verify devices using six-digit codes and the browser test-verification button is removed.
+
+## v2.37 combined local candidate (not deployed)
+
+The cumulative P1 + P2 change set, migration order, acceptance tests, and deployment gates are documented in `docs/RELEASE-V2-37-P1-P2-COMBINED-LOCAL.md`. Do not publish to GitHub, run Supabase SQL, or trigger Netlify without explicit authorization.

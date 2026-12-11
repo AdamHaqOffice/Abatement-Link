@@ -5,10 +5,15 @@ import { makeStoredReport } from './_compliance/report-runner.js';
 import { canRead } from './_erp/core.js';
 const errorResponse=(message,status=400)=>({statusCode:status,headers:{'content-type':'application/json','cache-control':'no-store'},body:JSON.stringify({error:message})});
 export async function handler(event) {
- if(event.httpMethod!=='POST')return errorResponse('POST required.',405);
+ if(!['POST','GET'].includes(event.httpMethod))return errorResponse('POST or status GET required.',405);
+ if(event.httpMethod==='GET' && event.queryStringParameters?.action!=='delivery-status')return errorResponse('Unknown status request.',404);
  const db=admin(); let user;
  try{ user=await authenticated(event,db); }catch(e){return errorResponse(e.message,401);}
  try{
+  if(event.httpMethod==='GET') {
+   const configured=process.env.REPORT_SCHEDULER_ENABLED==='true' && process.env.REPORT_EMAIL_DRY_RUN==='false' && !!process.env.SENDGRID_API_KEY && !!process.env.REPORT_FROM_EMAIL;
+   return {statusCode:200,headers:{'content-type':'application/json','cache-control':'no-store'},body:JSON.stringify({configured,disclaimer:'Email configuration alone does not prove scheduler operation or successful delivery. Verify a staging delivery.'})};
+  }
   const body=JSON.parse(event.body||'{}');
   if(!/^[0-9a-f-]{36}$/i.test(String(body.project_id||'')))return errorResponse('Select a project.');
   if(body.action==='download'){
