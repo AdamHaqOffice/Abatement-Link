@@ -76,7 +76,7 @@ export function parsePayload(payload) {
   const jobNo = String(payload.JobNo || payload.job_no || payload.jobNumber || '').trim();
   const timestamp = parseDeviceTimestamp(payload.TS || payload.timestamp);
   const validationCode = String(payload.validation_code || payload.ValidationCode || payload.code || '').trim();
-  const count = Math.max(1, Number(payload.Count || 1));
+  const count = Math.max(1, Math.min(100, Number(payload.Count || 1) || 1));
   const readings = [];
 
   for (let i = 1; i <= count; i += 1) {

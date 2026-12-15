@@ -47,18 +47,18 @@ export const handler = async (event) => {
     if (!serial) return json(400, { error: 'Serial number is required.' });
 
     const { data: existing, error: existingError } = await db.from('devices')
-      .select('id, owner_id, verified_at, nickname, model, created_at')
+      .select('id, owner_id, verified_at, nickname, model, created_at, retired_at')
       .eq('serial_number', serial)
       .order('created_at', { ascending: false });
     if (existingError) return json(500, { error: existingError.message });
 
-    const duplicates = existing || [];
+    const duplicates = (existing || []).filter((registered) => !registered.retired_at);
     if (duplicates.length && !body.confirmDuplicate) {
       return json(200, {
         requiresConfirmation: true,
         serial,
         duplicateCount: duplicates.length,
-        message: 'This device already exists, if you verify it all previous data may be deleted and ownership will be moved to this account.',
+        message: 'This device already exists, verification does not permit deleting or overwriting historical monitoring records.',
       });
     }
 
@@ -80,26 +80,27 @@ export const handler = async (event) => {
       device,
       pendingTakeover: duplicates.length > 0,
       message: duplicates.length
-        ? 'Device added as Not Verified. After verification, choose whether to keep or delete previous data.'
+        ? 'Device added as Not Verified. Verification and an authorized transfer are required. Historical records will be preserved.'
         : 'Device added as Not Verified.',
     });
   }
 
   if (body.action === 'finalize-takeover') {
     const deviceId = body.deviceId;
-    const deletePreviousData = Boolean(body.deletePreviousData);
+    if (body.deletePreviousData) return json(400, { error: 'Destructive takeovers are disabled. Monitoring history is always preserved.' });
     if (!deviceId) return json(400, { error: 'deviceId is required.' });
 
     const { data: device, error: deviceError } = await db.from('devices').select('*').eq('id', deviceId).maybeSingle();
     if (deviceError) return json(500, { error: deviceError.message });
     if (!device) return json(404, { error: 'Device not found.' });
     if (device.owner_id !== user.id) return json(403, { error: 'Only the account that added this device can finish ownership transfer.' });
-    if (!device.verified_at) return json(400, { error: 'Verify this device first, then choose whether to keep or delete previous data.' });
+    if (!device.verified_at) return json(400, { error: 'Verify this device on the physical monitor before completing transfer.' });
 
     const { data: previous, error: previousError } = await db.from('devices')
       .select('*')
       .eq('serial_number', device.serial_number)
       .neq('id', device.id)
+      .is('retired_at', null)
       .order('updated_at', { ascending: false });
     if (previousError) return json(500, { error: previousError.message });
 
@@ -118,57 +119,16 @@ export const handler = async (event) => {
       if (memberError || !memberships?.length) return json(403, { error: 'Only an owner or administrator of the existing company may transfer this registration.' });
     }
 
-    const previousIds = (previous || []).map((item) => item.id);
-    const now = new Date().toISOString();
-    let movedReadings = 0;
-    let movedAlarms = 0;
-
-    if (previousIds.length) {
-      if (!deletePreviousData) {
-        const { data: movedReadingRows, error: readingError } = await db.from('device_readings')
-          .update({ device_id: device.id })
-          .in('device_id', previousIds)
-          .select('id');
-        if (readingError) return json(500, { error: readingError.message });
-        movedReadings = movedReadingRows?.length || 0;
-
-        const { data: movedAlarmRows, error: alarmError } = await db.from('alarm_events')
-          .update({ device_id: device.id })
-          .in('device_id', previousIds)
-          .select('id');
-        if (alarmError) return json(500, { error: alarmError.message });
-        movedAlarms = movedAlarmRows?.length || 0;
-      }
-
-      const { error: deleteError } = await db.from('devices').delete().in('id', previousIds);
-      if (deleteError) return json(500, { error: deleteError.message });
-    }
-
-    const latestSource = (previous || []).find((item) => item.latest_metrics && Object.keys(item.latest_metrics || {}).length) || null;
-    const targetHasMetrics = device.latest_metrics && Object.keys(device.latest_metrics || {}).length;
-    const updatePayload = {
-      owner_id: user.id,
-      pending_takeover: false,
-      takeover_finalized_at: now,
-      updated_at: now,
-    };
-    if (!targetHasMetrics && latestSource?.latest_metrics) updatePayload.latest_metrics = latestSource.latest_metrics;
-    if (!device.last_seen_at && latestSource?.last_seen_at) updatePayload.last_seen_at = latestSource.last_seen_at;
-    if (!device.last_job_no && latestSource?.last_job_no) updatePayload.last_job_no = latestSource.last_job_no;
-
-    const { error: updateError } = await db.from('devices').update(updatePayload).eq('id', device.id);
-    if (updateError) return json(500, { error: updateError.message });
-
+    // This RPC is one transaction: retire old registrations, revoke their keys,
+    // and finalize the new registration WITHOUT moving or deleting old evidence.
+    const { data: result, error: transferError } = await db.rpc('complete_safe_device_transfer', {
+      p_device_id: device.id, p_actor_id: user.id,
+    });
+    if (transferError) return json(503, { error: 'Safe takeover unavailable. Apply and verify the v2.37 P1 migration before transferring devices.' });
     return json(200, {
-      ok: true,
-      serial: device.serial_number,
-      deletedPreviousData: deletePreviousData,
-      previousRegistrationsRemoved: previousIds.length,
-      movedReadings,
-      movedAlarms,
-      message: deletePreviousData
-        ? 'Ownership moved to this account and previous data was deleted.'
-        : `Ownership moved to this account. Kept ${movedReadings} previous readings and ${movedAlarms} alarm records.`,
+      ok: true, serial: device.serial_number,
+      preservedHistory: true, previousRegistrationsRetired: result?.previous_registrations_retired || 0,
+      message: 'Ownership transfer completed. Previous registration history is preserved, and old credentials were revoked.',
     });
   }
 

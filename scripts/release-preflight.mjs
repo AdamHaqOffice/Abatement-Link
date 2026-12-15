@@ -16,6 +16,21 @@ for(const n of requiredMigrations)if(!fs.existsSync(path.join(root,'database',pa
 for(const file of ['src/components/DeviceConnectionReadiness.jsx', 'src/components/DeviceConnectionReadiness.css', 'src/lib/deviceConnectionReadiness.mjs', 'tools/inspect-firmware-capture.mjs'])
  if(!fs.existsSync(path.join(root,file)))problems.push(`Missing v2.36 firmware-readiness module: ${file}`);
 
+// Combined P1+P2 release must carry both staged migrations and authorization helpers.
+for(const file of [
+ 'database/abatement-link-v2-37-p1-safety.sql',
+ 'database/abatement-link-v2-37-p2-subscriptions.sql',
+ 'src/lib/deviceHealth.mjs',
+ 'netlify/functions/_p2/projectSubscriptions.mjs',
+ 'docs/RELEASE-V2-37-P1-P2-COMBINED-LOCAL.md'
+]) if(!fs.existsSync(path.join(root,file))) problems.push(`Missing v2.37 P1+P2 release file: ${file}`);
+// P3 unifies the demo, reporting and integration test journeys.
+for(const file of [
+ 'src/lib/demoWorkspace.mjs','src/DemoWorkspace.jsx',
+ 'src/lib/integrationTestBench.mjs','src/ReportWorkbench.jsx',
+ 'netlify/functions/integration-test-echo.js','tests/p3-ecosystem.test.mjs',
+ 'docs/RELEASE-V2-37-P1-P2-P3-LOCAL.md'
+]) if(!fs.existsSync(path.join(root,file))) problems.push(`Missing v2.37 P3 release file: ${file}`);
 const config=fs.readFileSync(path.join(root,'netlify.toml'),'utf8');
 for(const route of ['/qa/login','/prod/login','/api/v1/devices/login'])if(!config.includes(`from = "${route}"`))problems.push(`Firmware route missing: ${route}`);
 for(const fn of ['ingest-device','device-login','compliance-report','compliance-report-scheduler','alarm-escalation-scheduler','erp-manage','erp-pull'])
@@ -42,7 +57,7 @@ if(process.argv.includes('--runtime')){
 }
 notes.push('This check does not compile React, connect to Supabase, or simulate a physical PPM4.');
 notes.push('The scheduled email worker is disabled until explicit deployment verification.');
-console.log(`Abatement Link v2.36 preflight: ${problems.length?'FAILED':'PASS'} (${problems.length} source issues)`);
+console.log(`Abatement Link v2.37 P1+P2+P3 preflight: ${problems.length?'FAILED':'PASS'} (${problems.length} source issues)`);
 for(const msg of problems)console.error(`ERROR: ${msg}`);
 for(const msg of notes)console.log(`NOTE: ${msg}`);
 process.exitCode=problems.length?1:0;
